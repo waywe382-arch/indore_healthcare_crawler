@@ -1,0 +1,50 @@
+name: Indore Healthcare Business Crawler
+
+on:
+  workflow_dispatch:
+  # Optional weekly run. Remove this block if you only want manual runs.
+  schedule:
+    - cron: "30 2 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indore-healthcare-crawler
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run crawler
+        env:
+          MAX_WORKERS: "5"
+          REQUEST_DELAY_SECONDS: "0.6"
+          LOG_LEVEL: "INFO"
+        run: python crawler_indore_healthcare.py
+
+      - name: Upload crawler output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: indore-healthcare-leads-${{ github.run_number }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 30
