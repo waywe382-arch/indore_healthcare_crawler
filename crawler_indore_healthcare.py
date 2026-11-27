@@ -4,9 +4,7 @@ Indore-region healthcare business lead crawler.
 
 Searches the PIN codes supplied in the accompanying ZIP-code document for:
   * Homeopathic Doctor
-  * Sleep Specialist
-  * Acupuncture and Acupressure Doctor
-  * Physiotherapist
+
 
 This uses Google's public-facing Maps search response format, which is
 undocumented and may change. Use moderate request rates and comply with
@@ -36,10 +34,7 @@ from urllib3.util.retry import Retry
 
 PART_ID = "indore_healthcare_part_01"
 CATEGORIES = [
-    "Homeopathic Doctor",
-    "Sleep Specialist",
-    "Acupuncture and Acupressure Doctor",
-    "Physiotherapist",
+    "Homeopathic Doctor"
 ]
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "5"))
 REQUEST_DELAY_SECONDS = float(os.getenv("REQUEST_DELAY_SECONDS", "0.6"))
@@ -52,16 +47,16 @@ MASTER_JSON = OUTPUT_DIR / "indore_healthcare_leads.json"
 # All distinct PIN codes appearing in the supplied document, including the
 # peripheral and regional-extension sections. Repeated PINs are listed once.
 PINCODE_AREAS = {
-    "452001": "Indore GPO; Tukoganj; Manorama Ganj; Palda; Takshashila; Udhyog Nagar; Crystal IT Park",
+    "452001": "Indore GPO; Tukoganj; Manorama Ganj; Palda; Takshashila; Udhyog Nagar; Crystal IT Park; Bhawarkua; IT Circle",
     "452002": "Indore City-2; Cloth Market; Rajwada adjoining areas",
     "452003": "Vallabhnagar; Pardesipura; New Palasia; New Siyaganj",
     "452005": "Bijasan Road",
     "452006": "Army Headquarters; Mhow Road adjoining areas",
     "452007": "Indore Nagar HO; Siyaganj; Ranipura",
     "452008": "Nipania; Indore Nipania",
-    "452009": "Sudama Nagar; Sinhasa IT Park (verify campus address)",
-    "452010": "Vijay Nagar; Scheme No. 54; Scheme No. 78; AB Road commercial belt; NRK Business Park; C21 Business Park",
-    "452011": "Nanda Nagar",
+    "452009": "Sudama Nagar; Sinhasa IT Park (verify campus address); Sanwer Road corridor",
+    "452010": "Vijay Nagar; Scheme No. 54; Scheme No. 78; AB Road commercial belt; NRK Business Park; C21 Business Park; Scheme 131",
+    "452011": "Nanda Nagar; industrial-residential eastern localities",
     "452012": "Rajendra Nagar",
     "452013": "Indore CAT",
     "452014": "Khatiwala Tank",
@@ -72,7 +67,7 @@ PINCODE_AREAS = {
     "452019": "Kanadia",
     "452020": "Kasturbagram; Datoda; Kampel",
     "453001": "Betma and surrounding localities",
-    "453111": "Hatod; Alwasa; Jamburdi Sarwar; Palia",
+    "453111": "Hatod; Alwasa; Jamburdi Sarwar; Palia; Airport-Super Corridor",
     "453112": "Gandhinagar; Jamburdi Hapsi; Palakhedi",
     "453115": "Depalpur; Agra; Aroda Kot; Banedia",
     "453220": "Gautampura; Bachhoda; Chambal; Farkoda",
@@ -84,25 +79,7 @@ PINCODE_AREAS = {
     "453552": "Simrol; Choral; Bai; Barkheda; Mendal",
     "453555": "Shri Aurobindo area",
     "453556": "IIM Indore Campus; Rau",
-    "453661": "Manpur; Hasalpur; Kamadpur; Khedi Sihod",
-    "453771": "Manglia; Barlai Jagir; Dakachiya; Panod; Todi",
-    "454001": "Dhar (regional outer hub)",
-    "454111": "Sardarpur",
-    "454116": "Rajgarh (Dhar district)",
-    "454221": "Bagh",
-    "454331": "Kukshi",
-    "454446": "Manawar",
-    "454449": "Dharampuri",
-    "454775": "Pithampur Industrial Area; Sectors 1-5; Auto Cluster",
-    "455001": "Dewas (regional outer hub)",
-    "455221": "Sonkatch (Dewas region)",
-    "456001": "Ujjain (regional outer hub)",
-    "456006": "Ujjain industrial / surrounding region (verify office)",
-    "456010": "Ujjain outskirts (verify office)",
-    "456220": "Nagda (Ujjain region)",
-    "456771": "Mahidpur (Ujjain district)",
-    "457001": "Ratlam",
-    "457222": "Jaora (Ratlam region)",
+    "453771": "Manglia",
 }
 
 USER_AGENTS = [
