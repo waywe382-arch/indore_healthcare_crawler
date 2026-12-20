@@ -1,0 +1,5 @@
+{
+  "name": "Indore Healthcare Crawler",
+  "description": "Indore-region healthcare business lead crawler migrated from Python to Node.js and Express.",
+  "requestFramePermissions": []
+}

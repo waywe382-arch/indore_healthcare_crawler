@@ -5,6 +5,10 @@ Indore-region healthcare business lead crawler.
 Searches the PIN codes supplied in the accompanying ZIP-code document for:
   * Homeopathic Doctor
 
+Supports optional dynamic category and city inputs via environment variables
+(SCRAPER_CATEGORIES, SCRAPER_CITIES, LEADFORGE_JOB_ID) passed by GitHub Actions
+workflow_dispatch. When SCRAPER_CITIES is blank, defaults to the original 33
+Indore-region PIN codes.
 
 This uses Google's public-facing Maps search response format, which is
 undocumented and may change. Use moderate request rates and comply with
@@ -33,9 +37,32 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 PART_ID = "indore_healthcare_part_01"
-CATEGORIES = [
+DEFAULT_CATEGORIES = [
     "Homeopathic Doctor"
 ]
+
+
+def parse_list_env(name: str, default: list[str] | None = None) -> list[str]:
+    """Parse a comma-separated or JSON-array environment variable."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return list(default) if default else []
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                items = [str(item).strip() for item in parsed if str(item).strip()]
+                return list(dict.fromkeys(items))
+        except json.JSONDecodeError:
+            pass
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return list(dict.fromkeys(items))
+
+
+CATEGORIES = parse_list_env("SCRAPER_CATEGORIES", DEFAULT_CATEGORIES)
+TARGET_CITIES = parse_list_env("SCRAPER_CITIES", [])
+JOB_ID = os.getenv("LEADFORGE_JOB_ID", "").strip()
+
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "5"))
 REQUEST_DELAY_SECONDS = float(os.getenv("REQUEST_DELAY_SECONDS", "0.6"))
 REQUEST_TIMEOUT = (10, 25)
@@ -43,6 +70,7 @@ OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "output"))
 CHECKPOINT_FILE = OUTPUT_DIR / "checkpoint.json"
 MASTER_CSV = OUTPUT_DIR / "indore_healthcare_leads.csv"
 MASTER_JSON = OUTPUT_DIR / "indore_healthcare_leads.json"
+MASTER_XLSX = OUTPUT_DIR / "indore_healthcare_leads.xlsx"
 
 # All distinct PIN codes appearing in the supplied document, including the
 # peripheral and regional-extension sections. Repeated PINs are listed once.
@@ -114,9 +142,9 @@ MAPS_PB = (
 
 CSV_FIELDS = [
     "business_name", "search_category", "primary_category", "all_categories",
-    "pincode", "areas_from_source_sheet", "phone_number", "website",
+    "city", "pincode", "areas_from_source_sheet", "phone_number", "website",
     "rating", "reviews_count", "address", "area", "latitude", "longitude",
-    "place_id", "place_url", "part_id", "search_query", "crawled_at",
+    "place_id", "place_url", "part_id", "job_id", "search_query", "crawled_at",
 ]
 
 
@@ -170,7 +198,13 @@ def clean_json_response(raw_text: str) -> Any:
     return json.loads(raw_text)
 
 
-def parse_places(data: Any, pincode: str, category: str, query: str) -> list[dict]:
+def parse_places(
+    data: Any,
+    location: str,
+    category: str,
+    query: str,
+    city_label: str = "",
+) -> list[dict]:
     records = []
     if not (isinstance(data, list) and data and isinstance(data[0], list) and len(data[0]) > 1):
         return records
@@ -178,6 +212,8 @@ def parse_places(data: Any, pincode: str, category: str, query: str) -> list[dic
     places = data[0][1]
     if not isinstance(places, list):
         return records
+
+    is_pincode = location in PINCODE_AREAS
 
     for place in places:
         try:
@@ -206,7 +242,7 @@ def parse_places(data: Any, pincode: str, category: str, query: str) -> list[dic
             address = (
                 details[39] if len(details) > 39 and details[39]
                 else details[18] if len(details) > 18 and details[18]
-                else f"{name}, {pincode}, India"
+                else f"{name}, {location}, India"
             )
             area = details[14] if len(details) > 14 and details[14] else ""
             place_url = (
@@ -214,13 +250,18 @@ def parse_places(data: Any, pincode: str, category: str, query: str) -> list[dic
                 if place_id else ""
             )
 
+            pin_match = re.search(r"\b\d{6}\b", str(address))
+            pincode = location if is_pincode else (pin_match.group(0) if pin_match else "")
+            resolved_city = city_label or ("Indore" if is_pincode else location)
+
             records.append({
                 "business_name": name.strip(),
                 "search_category": category,
                 "primary_category": primary_category,
                 "all_categories": ", ".join(str(x) for x in categories),
+                "city": resolved_city,
                 "pincode": pincode,
-                "areas_from_source_sheet": PINCODE_AREAS[pincode],
+                "areas_from_source_sheet": PINCODE_AREAS[location] if is_pincode else "",
                 "phone_number": deep_phone_search(details) or "N/A",
                 "website": website or "N/A",
                 "rating": rating_block[7] if len(rating_block) > 7 else "",
@@ -232,6 +273,7 @@ def parse_places(data: Any, pincode: str, category: str, query: str) -> list[dic
                 "place_id": place_id or "N/A",
                 "place_url": place_url or "N/A",
                 "part_id": PART_ID,
+                "job_id": JOB_ID,
                 "search_query": query,
                 "crawled_at": datetime.now(timezone.utc).isoformat(),
             })
@@ -249,12 +291,14 @@ class IndoreHealthcareCrawler:
         self.completed: set[str] = set()
         self.errors: list[dict] = []
         self.results: list[dict] = []
+        self.locations = TARGET_CITIES if TARGET_CITIES else list(PINCODE_AREAS.keys())
+        self.mode = "cities" if TARGET_CITIES else "pincodes"
         self.load_existing_outputs()
         self.load_checkpoint()
 
     @staticmethod
-    def combo_key(pin: str, category: str) -> str:
-        return f"{pin}::{category}"
+    def combo_key(location: str, category: str) -> str:
+        return f"{location}::{category}"
 
     def load_existing_outputs(self) -> None:
         # Rebuild in-memory state from per-combination files on rerun.
@@ -288,14 +332,20 @@ class IndoreHealthcareCrawler:
         }, indent=2), encoding="utf-8")
         temp.replace(CHECKPOINT_FILE)
 
-    def search_queries(self, pin: str, category: str) -> list[str]:
-        # Search both the postal code and named localities from the supplied sheet.
-        area_names = [x.strip() for x in PINCODE_AREAS[pin].split(";")]
-        area = area_names[0]
+    def search_queries(self, location: str, category: str) -> list[str]:
+        if location in PINCODE_AREAS:
+            # Search both the postal code and named localities from the supplied sheet.
+            area_names = [x.strip() for x in PINCODE_AREAS[location].split(";")]
+            area = area_names[0]
+            return [
+                f"{category} in {location}, Madhya Pradesh, India",
+                f"{category} in {area}, Madhya Pradesh, India",
+                f"best {category} near {location}, Madhya Pradesh, India",
+            ]
         return [
-            f"{category} in {pin}, Madhya Pradesh, India",
-            f"{category} in {area}, Madhya Pradesh, India",
-            f"best {category} near {pin}, Madhya Pradesh, India",
+            f"{category} in {location}, India",
+            f"best {category} in {location}, India",
+            f"{category} near {location}, India",
         ]
 
     def fetch_query(self, session: requests.Session, query: str) -> list[dict]:
@@ -308,40 +358,42 @@ class IndoreHealthcareCrawler:
         data = clean_json_response(response.text)
         return data
 
-    def scrape_combination(self, pin: str, category: str) -> tuple[str, list[dict], str]:
-        key = self.combo_key(pin, category)
+    def scrape_combination(self, location: str, category: str) -> tuple[str, list[dict], str]:
+        key = self.combo_key(location, category)
         session = make_session()
         combo_rows: list[dict] = []
         combo_ids: set[str] = set()
         had_successful_response = False
         last_error = ""
+        city_label = "Indore" if location in PINCODE_AREAS else location
 
         try:
-            for query in self.search_queries(pin, category):
+            for query in self.search_queries(location, category):
                 try:
                     data = self.fetch_query(session, query)
                     had_successful_response = True
-                    for row in parse_places(data, pin, category, query):
+                    for row in parse_places(data, location, category, query, city_label=city_label):
                         pid = str(row.get("place_id", ""))
                         dedup_key = pid if pid and pid != "N/A" else (
-                            f"{row['business_name'].lower()}|{pin}|{category}"
+                            f"{row['business_name'].lower()}|{location}|{category}"
                         )
                         if dedup_key not in combo_ids:
                             combo_ids.add(dedup_key)
                             combo_rows.append(row)
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
-                    log.warning("Query failed (%s / %s): %s", pin, category, last_error)
+                    log.warning("Query failed (%s / %s): %s", location, category, last_error)
                 time.sleep(REQUEST_DELAY_SECONDS + random.uniform(0.1, 0.5))
         finally:
             session.close()
 
         # Do not mark a combination complete if every request failed.
         if had_successful_response:
-            safe_category = re.sub(r"[^a-z0-9]+", "_", category.lower()).strip("_")
+            safe_location = re.sub(r"[^a-z0-9]+", "_", location.lower()).strip("_") or "loc"
+            safe_category = re.sub(r"[^a-z0-9]+", "_", category.lower()).strip("_") or "cat"
             combo_dir = OUTPUT_DIR / "by_combination"
             combo_dir.mkdir(parents=True, exist_ok=True)
-            base = combo_dir / f"{pin}_{safe_category}"
+            base = combo_dir / f"{safe_location}_{safe_category}"
             write_json_atomic(base.with_suffix(".json"), combo_rows)
             write_csv_atomic(base.with_suffix(".csv"), combo_rows, CSV_FIELDS)
 
@@ -350,7 +402,7 @@ class IndoreHealthcareCrawler:
                 for row in combo_rows:
                     pid = str(row.get("place_id", ""))
                     dedup_key = pid if pid and pid != "N/A" else (
-                        f"{row['business_name'].lower()}|{pin}|{category}"
+                        f"{row['business_name'].lower()}|{location}|{category}"
                     )
                     if dedup_key not in self.seen_ids:
                         self.seen_ids.add(dedup_key)
@@ -377,25 +429,36 @@ class IndoreHealthcareCrawler:
         for row in all_rows:
             pid = str(row.get("place_id", ""))
             key = pid if pid and pid != "N/A" else (
-                f"{row.get('business_name','').lower()}|{row.get('pincode')}|{row.get('search_category')}"
+                f"{row.get('business_name','').lower()}|{row.get('city', row.get('pincode', ''))}|{row.get('search_category')}"
             )
             unique.setdefault(key, row)
         rows = list(unique.values())
-        rows.sort(key=lambda x: (x.get("pincode", ""), x.get("search_category", ""), x.get("business_name", "")))
+        rows.sort(key=lambda x: (
+            x.get("city", ""),
+            x.get("pincode", ""),
+            x.get("search_category", ""),
+            x.get("business_name", ""),
+        ))
         for index, row in enumerate(rows, 1):
             row["s_no"] = index
 
         fields = ["s_no"] + CSV_FIELDS
         write_json_atomic(MASTER_JSON, rows)
         write_csv_atomic(MASTER_CSV, rows, fields)
+        write_xlsx_atomic(MASTER_XLSX, rows, fields)
 
-        # Separate files by PIN code and category.
-        for key_name, field_name in (("by_pincode", "pincode"), ("by_category", "search_category")):
+        # Separate files by PIN code, city, and category.
+        for key_name, field_name in (
+            ("by_pincode", "pincode"),
+            ("by_city", "city"),
+            ("by_category", "search_category"),
+        ):
             folder = OUTPUT_DIR / key_name
             folder.mkdir(parents=True, exist_ok=True)
             grouped: dict[str, list[dict]] = {}
             for row in rows:
-                grouped.setdefault(str(row.get(field_name, "unknown")), []).append(row)
+                label_val = str(row.get(field_name) or "unknown")
+                grouped.setdefault(label_val, []).append(row)
             for label, group_rows in grouped.items():
                 safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", label)
                 write_csv_atomic(folder / f"{safe}.csv", group_rows, fields)
@@ -403,44 +466,58 @@ class IndoreHealthcareCrawler:
 
         summary = {
             "part_id": PART_ID,
-            "unique_pincodes": len(PINCODE_AREAS),
+            "job_id": JOB_ID,
+            "mode": self.mode,
+            "unique_pincodes": len(PINCODE_AREAS) if self.mode == "pincodes" else 0,
+            "cities": TARGET_CITIES if TARGET_CITIES else ["Indore"],
             "categories": CATEGORIES,
-            "planned_combinations": len(PINCODE_AREAS) * len(CATEGORIES),
+            "planned_combinations": len(self.locations) * len(CATEGORIES),
             "completed_combinations": len(self.completed),
             "failed_combinations": self.errors,
             "unique_leads_in_master": len(rows),
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
         write_json_atomic(OUTPUT_DIR / "run_summary.json", summary)
+        write_json_atomic(OUTPUT_DIR / "job_metadata.json", {
+            "job_id": JOB_ID,
+            "categories": CATEGORIES,
+            "cities": TARGET_CITIES if TARGET_CITIES else ["Indore (33 PIN codes)"],
+            "mode": self.mode,
+            "total_combinations": len(self.locations) * len(CATEGORIES),
+            "unique_leads": len(rows),
+            "generated_at": summary["generated_at"],
+        })
         log.info("Exported %d unique leads.", len(rows))
 
     def run(self) -> None:
         tasks = [
-            (pin, category)
-            for pin in PINCODE_AREAS
+            (loc, category)
+            for loc in self.locations
             for category in CATEGORIES
-            if self.combo_key(pin, category) not in self.completed
+            if self.combo_key(loc, category) not in self.completed
         ]
-        total = len(PINCODE_AREAS) * len(CATEGORIES)
-        log.info("Part: %s | PIN codes: %d | categories: %d | combinations: %d",
-                 PART_ID, len(PINCODE_AREAS), len(CATEGORIES), total)
+        total = len(self.locations) * len(CATEGORIES)
+        log.info(
+            "Part: %s | job_id: %s | mode: %s | locations: %d | categories: %d | combinations: %d",
+            PART_ID, JOB_ID or "manual", self.mode, len(self.locations), len(CATEGORIES), total
+        )
         log.info("Already completed: %d | remaining: %d | workers: %d",
                  len(self.completed), len(tasks), MAX_WORKERS)
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futures = {pool.submit(self.scrape_combination, pin, cat): (pin, cat) for pin, cat in tasks}
+            futures = {pool.submit(self.scrape_combination, loc, cat): (loc, cat) for loc, cat in tasks}
             for future in as_completed(futures):
-                pin, category = futures[future]
+                loc, category = futures[future]
                 try:
                     key, rows, error = future.result()
                     if error:
-                        self.errors.append({"pincode": pin, "category": category, "error": error})
-                        log.error("FAILED %s | %s | %s", pin, category, error)
+                        self.errors.append({"location": loc, "pincode": loc if loc in PINCODE_AREAS else "", "category": category, "error": error})
+                        log.error("FAILED %s | %s | %s", loc, category, error)
                     else:
-                        log.info("DONE %s | %s | %d results", pin, category, len(rows))
+                        log.info("DONE %s | %s | %d results", loc, category, len(rows))
                 except Exception as exc:
-                    self.errors.append({"pincode": pin, "category": category, "error": repr(exc)})
-                    log.exception("Worker crashed for %s | %s", pin, category)
+                    self.errors.append({"location": loc, "pincode": loc if loc in PINCODE_AREAS else "", "category": category, "error": repr(exc)})
+                    log.exception("Worker crashed for %s | %s", loc, category)
 
         self.export_all()
         log.info("Run finished. Completed combinations: %d/%d; failed this run: %d",
@@ -461,6 +538,24 @@ def write_csv_atomic(path: Path, rows: list[dict], fields: list[str]) -> None:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    temp.replace(path)
+
+
+def write_xlsx_atomic(path: Path, rows: list[dict], fields: list[str]) -> None:
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        log.warning("openpyxl not installed; skipping Excel (.xlsx) export.")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Leads"
+    ws.append(fields)
+    for row in rows:
+        ws.append([row.get(field, "") for field in fields])
+    wb.save(temp)
     temp.replace(path)
 
 
