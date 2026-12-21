@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  base: "/indore_healthcare_crawler/",
   plugins: [react(), tailwindcss()],
   build: {
     outDir: "dist/client",
