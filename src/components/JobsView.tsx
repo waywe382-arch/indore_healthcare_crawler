@@ -1,3 +1,4 @@
+﻿import { apiUrl } from "../lib/api";
 import { useMemo, useState } from "react";
 import { Download, ExternalLink, RefreshCw, Square } from "lucide-react";
 import type { JobRecord, JobStatus } from "../types";
@@ -184,7 +185,7 @@ export function JobsView({
                       )}
                     </td>
                     <td className="px-5 py-3.5 align-top text-[#0F172A] max-w-[200px]">
-                      {job.categories.join(", ") || "—"}
+                      {job.categories.join(", ") || "â€”"}
                     </td>
                     <td className="px-5 py-3.5 align-top text-[#334155] max-w-[200px]">
                       {job.cities.length > 0
@@ -243,23 +244,23 @@ export function JobsView({
                               View Leads
                             </button>
                             <span className="text-[#CBD5E1]" aria-hidden="true">
-                              ·
+                              Â·
                             </span>
                             <a
-                              href={`/api/jobs/${job.run_id}/download?format=json`}
+                              href={apiUrl(`/api/jobs/${job.run_id}/download?format=json`)}
                               className="inline-flex items-center gap-1 text-[#334155] hover:text-[#0F172A]"
                             >
                               <Download className="h-3 w-3" aria-hidden="true" />
                               JSON
                             </a>
                             <a
-                              href={`/api/jobs/${job.run_id}/download?format=csv`}
+                              href={apiUrl(`/api/jobs/${job.run_id}/download?format=csv`)}
                               className="text-[#334155] hover:text-[#0F172A]"
                             >
                               CSV
                             </a>
                             <a
-                              href={`/api/jobs/${job.run_id}/download?format=xlsx`}
+                              href={apiUrl(`/api/jobs/${job.run_id}/download?format=xlsx`)}
                               className="text-[#334155] hover:text-[#0F172A]"
                             >
                               XLSX
@@ -284,3 +285,5 @@ export function JobsView({
     </div>
   );
 }
+
+

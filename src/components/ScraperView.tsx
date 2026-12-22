@@ -1,3 +1,4 @@
+﻿import { apiUrl } from "../lib/api";
 import { useState, type KeyboardEvent, type FormEvent } from "react";
 import { ArrowRight, Loader2, Play, Plus, X } from "lucide-react";
 import type { GitHubConfigStatus, JobRecord, NavPage } from "../types";
@@ -156,7 +157,7 @@ export function ScraperView({
 
     setSubmitting(true);
     try {
-      const res = await fetch("/api/jobs", {
+      const res = await fetch(apiUrl("/api/jobs"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -376,7 +377,7 @@ export function ScraperView({
             {successJob && (
               <div className="rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-3 text-[13px] text-[#166534]">
                 <div className="font-semibold">
-                  Workflow dispatched — Job {successJob.job_id}
+                  Workflow dispatched â€” Job {successJob.job_id}
                 </div>
                 <p className="mt-1">
                   GitHub Actions has queued your Python scraper run. Track live progress on Job Monitoring.
@@ -433,7 +434,7 @@ export function ScraperView({
               </div>
               <div className="mt-2 text-[13px] text-[#475569]">
                 <span className="font-mono tabular-nums">{categories.length}</span>{" "}
-                categor{categories.length === 1 ? "y" : "ies"} ×{" "}
+                categor{categories.length === 1 ? "y" : "ies"} Ã—{" "}
                 <span className="font-mono tabular-nums">{cities.length}</span>{" "}
                 cit{cities.length === 1 ? "y" : "ies"}
               </div>
@@ -460,13 +461,13 @@ export function ScraperView({
                 <div>
                   <dt className="font-mono text-[#64748B]">categories</dt>
                   <dd className="mt-0.5 font-mono text-[#0F172A] break-words">
-                    {categories.length > 0 ? categories.join(", ") : "—"}
+                    {categories.length > 0 ? categories.join(", ") : "â€”"}
                   </dd>
                 </div>
                 <div>
                   <dt className="font-mono text-[#64748B]">cities</dt>
                   <dd className="mt-0.5 font-mono text-[#0F172A] break-words">
-                    {cities.length > 0 ? cities.join(", ") : "—"}
+                    {cities.length > 0 ? cities.join(", ") : "â€”"}
                   </dd>
                 </div>
               </dl>
@@ -489,3 +490,5 @@ export function ScraperView({
     </div>
   );
 }
+
+

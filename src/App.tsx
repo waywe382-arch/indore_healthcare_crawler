@@ -1,3 +1,4 @@
+﻿import { apiUrl } from "./lib/api";
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -61,7 +62,7 @@ export default function App() {
 
   const fetchConfig = useCallback(async () => {
     try {
-      const res = await fetch("/api/config");
+      const res = await fetch(apiUrl("/api/config"));
       if (res.ok) {
         setConfig((await res.json()) as GitHubConfigStatus);
       }
@@ -74,7 +75,7 @@ export default function App() {
     if (!silent) setJobsLoading(true);
     setJobsError(null);
     try {
-      const res = await fetch("/api/jobs");
+      const res = await fetch(apiUrl("/api/jobs"));
       const data = (await res.json()) as {
         jobs?: JobRecord[];
         stats?: DashboardStats;
@@ -103,8 +104,8 @@ export default function App() {
     try {
       const url =
         runId && runId > 0
-          ? `/api/results?runId=${encodeURIComponent(String(runId))}`
-          : "/api/results";
+          ? apiUrl(`/api/results?runId=${encodeURIComponent(String(runId))}`)
+          : apiUrl("/api/results");
       const res = await fetch(url);
       const data = (await res.json()) as ResultsPayload & { error?: string };
       if (!res.ok) {
@@ -178,7 +179,7 @@ export default function App() {
 
   async function handleCancelRun(runId: number) {
     setJobsError(null);
-    const res = await fetch(`/api/jobs/${runId}/cancel`, { method: "POST" });
+    const res = await fetch(apiUrl(`/api/jobs/${runId}/cancel`), { method: "POST" });
     if (!res.ok) {
       const data = (await res.json()) as { error?: string };
       setJobsError(data.error || "Failed to cancel workflow run.");
@@ -386,3 +387,5 @@ export default function App() {
     </div>
   );
 }
+
+

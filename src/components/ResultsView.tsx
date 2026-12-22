@@ -1,3 +1,4 @@
+﻿import { apiUrl } from "../lib/api";
 import { useMemo, useState } from "react";
 import { Download, ExternalLink, RefreshCw, Search } from "lucide-react";
 import type { AvailableRunSummary, ResultsPayload } from "../types";
@@ -95,21 +96,21 @@ export function ResultsView({
           {activeRunId !== null && leads.length > 0 && (
             <>
               <a
-                href={`/api/jobs/${activeRunId}/download?format=json`}
+                href={apiUrl(`/api/jobs/${activeRunId}/download?format=json`)}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-[13px] font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 JSON
               </a>
               <a
-                href={`/api/jobs/${activeRunId}/download?format=csv`}
+                href={apiUrl(`/api/jobs/${activeRunId}/download?format=csv`)}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-[13px] font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 CSV
               </a>
               <a
-                href={`/api/jobs/${activeRunId}/download?format=xlsx`}
+                href={apiUrl(`/api/jobs/${activeRunId}/download?format=xlsx`)}
                 className="inline-flex items-center gap-1.5 rounded-md bg-[#0F172A] px-3.5 py-2 text-[13px] font-medium text-white transition-colors hover:bg-[#1E293B] whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -174,7 +175,7 @@ export function ResultsView({
               ) : (
                 availableRuns.map((run) => (
                   <option key={run.run_id} value={run.run_id}>
-                    {run.job_id} — {formatDateTime(run.completed_at)}
+                    {run.job_id} â€” {formatDateTime(run.completed_at)}
                   </option>
                 ))
               )}
@@ -225,14 +226,14 @@ export function ResultsView({
             <span className="font-mono text-[#0F172A]">
               {results.artifact_name}
             </span>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true">Â·</span>
             <span className="font-mono tabular-nums">
               Showing {filteredLeads.length.toLocaleString()} of{" "}
               {leads.length.toLocaleString()} records
             </span>
             {results.source_file && (
               <>
-                <span aria-hidden="true">·</span>
+                <span aria-hidden="true">Â·</span>
                 <span className="font-mono">{results.source_file}</span>
               </>
             )}
@@ -305,10 +306,10 @@ export function ResultsView({
                       {lead.category}
                     </td>
                     <td className="px-5 py-3 align-top text-[#334155] whitespace-nowrap">
-                      {lead.city || "—"}
+                      {lead.city || "â€”"}
                     </td>
                     <td className="px-5 py-3 align-top font-mono text-[12px] text-[#334155] tabular-nums whitespace-nowrap">
-                      {lead.phone_number || "—"}
+                      {lead.phone_number || "â€”"}
                     </td>
                     <td className="px-5 py-3 align-top max-w-[200px] truncate">
                       {isSafeHttpUrl(lead.website) ? (
@@ -321,11 +322,11 @@ export function ResultsView({
                           {formatHost(lead.website)}
                         </a>
                       ) : (
-                        <span className="text-[#94A3B8]">—</span>
+                        <span className="text-[#94A3B8]">â€”</span>
                       )}
                     </td>
                     <td className="px-5 py-3 align-top text-[12px] text-[#475569] max-w-[300px]">
-                      {lead.address || "—"}
+                      {lead.address || "â€”"}
                     </td>
                   </tr>
                 ))}
@@ -346,3 +347,5 @@ export function ResultsView({
     </div>
   );
 }
+
+
