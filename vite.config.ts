@@ -3,7 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
-  base: "/indore_healthcare_crawler/",
+  // GitHub Pages serves the app from /<repo>/; Vercel and local dev serve from /.
+  base: process.env.GITHUB_PAGES === "true" ? "/indore_healthcare_crawler/" : "/",
   plugins: [react(), tailwindcss()],
   build: {
     outDir: "dist/client",
