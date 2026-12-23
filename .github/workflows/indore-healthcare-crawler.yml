@@ -1,38 +1,36 @@
-name: Indore Healthcare Business Crawler
+﻿name: Generic Business Crawler
 
 on:
   workflow_dispatch:
     inputs:
       categories:
         description: "Comma-separated business categories"
-        required: false
-        default: "Homeopathic Doctor"
+        required: true
+        default: "Dentist, Bakery"
         type: string
       cities:
-        description: "Comma-separated cities (blank uses default 33 Indore PIN codes)"
-        required: false
-        default: ""
+        description: "Comma-separated cities"
+        required: true
+        default: "Chennai"
         type: string
       job_id:
-        description: "LeadForge job tracking ID"
+        description: "Job tracking ID"
         required: false
         default: ""
         type: string
-  # Optional weekly run. Remove this block if you only want manual runs.
-  schedule:
-    - cron: "30 2 * * 1"
 
 permissions:
   contents: read
 
 concurrency:
-  group: indore-healthcare-crawler
+  group: generic-business-crawler
   cancel-in-progress: false
 
 jobs:
   crawl:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -49,21 +47,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run crawler
+      - name: Run generic crawler
         env:
-          MAX_WORKERS: "5"
-          REQUEST_DELAY_SECONDS: "0.6"
+          MAX_WORKERS: "3"
+          REQUEST_DELAY_SECONDS: "1"
           LOG_LEVEL: "INFO"
-          SCRAPER_CATEGORIES: ${{ github.event.inputs.categories }}
-          SCRAPER_CITIES: ${{ github.event.inputs.cities }}
-          LEADFORGE_JOB_ID: ${{ github.event.inputs.job_id }}
+          SCRAPER_CATEGORIES: ${{ inputs.categories }}
+          SCRAPER_CITIES: ${{ inputs.cities }}
+          LEADFORGE_JOB_ID: ${{ inputs.job_id }}
         run: python crawler_indore_healthcare.py
 
       - name: Upload crawler output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: indore-healthcare-leads-${{ github.run_number }}
+          name: generic-business-leads-${{ github.run_number }}
           path: output/
           if-no-files-found: warn
           retention-days: 30
