@@ -23,15 +23,24 @@ const EMPTY_STATS: DashboardStats = {
   total_businesses_collected: 0,
 };
 
-function parsePageFromHash(): NavPage {
-  return window.location.hash.replace(/^#\/?/, "") === "results"
-    ? "results"
-    : "scraper";
+function parsePageFromLocation(): NavPage {
+  const pageParam = new URLSearchParams(window.location.search).get("page");
+  if (pageParam === "results") return "results";
+  if (window.location.hash.replace(/^#\/?/, "") === "results") return "results";
+  return "scraper";
+}
+
+function buildPageUrl(page: NavPage): URL {
+  const url = new URL(window.location.href);
+  url.hash = "";
+  if (page === "results") url.searchParams.set("page", "results");
+  else url.searchParams.delete("page");
+  return url;
 }
 
 export default function App() {
   const [activePage, setActivePage] = useState<NavPage>(() =>
-    parsePageFromHash()
+    parsePageFromLocation()
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -50,22 +59,34 @@ export default function App() {
   const [resultsError, setResultsError] = useState<string | null>(null);
 
   useEffect(() => {
-    function handleHashChange() {
-      setActivePage(parsePageFromHash());
+    function handlePopState() {
+      setActivePage(parsePageFromLocation());
       setMobileMenuOpen(false);
     }
-    window.addEventListener("hashchange", handleHashChange);
-    return () => window.removeEventListener("hashchange", handleHashChange);
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  // Legacy #/results links are rewritten to ?page=results so the page route is
+  // never treated as an element id by hash-scrolling scripts.
+  useEffect(() => {
+    if (!window.location.hash) return;
+    window.history.replaceState(
+      null,
+      "",
+      buildPageUrl(parsePageFromLocation())
+    );
   }, []);
 
   const navigate = useCallback((page: NavPage) => {
     setMobileMenuOpen(false);
-    const targetHash = `#/${page}`;
-    if (window.location.hash === targetHash) {
-      setActivePage(page);
-      return;
+    setActivePage(page);
+    const nextUrl = buildPageUrl(page);
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    const nextPath = `${nextUrl.pathname}${nextUrl.search}`;
+    if (window.location.hash || currentPath !== nextPath) {
+      window.history.pushState({ page }, "", nextUrl);
     }
-    window.location.hash = targetHash;
   }, []);
 
   const fetchConfig = useCallback(async () => {
