@@ -189,16 +189,23 @@ export function validateScrapeInputs(
     );
   }
 
-  let cities: string[] = [];
-  if (Array.isArray(citiesRaw)) {
-    cities = Array.from(
-      new Set(
-        citiesRaw
-          .filter((x): x is string => typeof x === "string")
-          .map(sanitizeInputValue)
-          .filter(Boolean)
-      )
-    );
+  if (!Array.isArray(citiesRaw)) {
+    throw Object.assign(new Error("Cities must be an array of strings."), {
+      statusCode: 400,
+    });
+  }
+  const cities = Array.from(
+    new Set(
+      citiesRaw
+        .filter((x): x is string => typeof x === "string")
+        .map(sanitizeInputValue)
+        .filter(Boolean)
+    )
+  );
+  if (cities.length === 0) {
+    throw Object.assign(new Error("Enter at least one city."), {
+      statusCode: 400,
+    });
   }
   if (cities.length > 30) {
     throw Object.assign(
@@ -256,6 +263,8 @@ async function readGitHubErrorMessage(res: Response): Promise<string> {
 export class GitHubActionsService {
   private dispatches: TrackedDispatch[] = [];
   private artifactCache = new Map<number, ParsedArtifactData>();
+  private inflightArtifacts = new Map<number, Promise<ParsedArtifactData>>();
+  private leadCountFailures = new Set<number>();
 
   private setCache(runId: number, data: ParsedArtifactData): void {
     if (this.artifactCache.has(runId)) {
@@ -435,7 +444,7 @@ export class GitHubActionsService {
         categories:
           cached?.categories && cached.categories.length > 0
             ? cached.categories
-            : matchedDispatch?.categories || ["Homeopathic Doctor"],
+            : matchedDispatch?.categories || [],
         cities:
           cached?.cities && cached.cities.length > 0
             ? cached.cities
@@ -483,6 +492,8 @@ export class GitHubActionsService {
       }
     }
 
+    await this.hydrateLeadCounts(jobs);
+
     const stats: DashboardStats = {
       total_jobs: jobs.length,
       completed_jobs: jobs.filter((j) => j.status === "Completed").length,
@@ -514,6 +525,42 @@ export class GitHubActionsService {
     }
   }
 
+  private async hydrateLeadCounts(jobs: JobRecord[]): Promise<void> {
+    const pending = jobs.filter(
+      (job) =>
+        job.status === "Completed" &&
+        job.has_artifacts &&
+        job.run_id !== null &&
+        job.leads_count === null &&
+        !this.leadCountFailures.has(job.run_id)
+    );
+
+    for (let i = 0; i < pending.length; i += 4) {
+      const batch = pending.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (job) => {
+          const runId = job.run_id;
+          if (runId === null) return;
+          try {
+            const artifact = await this.getArtifactData(runId);
+            job.leads_count = artifact.leads.length;
+            if (artifact.job_id && job.job_id.startsWith("GH-")) {
+              job.job_id = artifact.job_id;
+            }
+            if (job.categories.length === 0 && artifact.categories.length > 0) {
+              job.categories = artifact.categories;
+            }
+            if (job.cities.length === 0 && artifact.cities.length > 0) {
+              job.cities = artifact.cities;
+            }
+          } catch {
+            this.leadCountFailures.add(runId);
+          }
+        })
+      );
+    }
+  }
+
   async getArtifactData(
     runId: number,
     forceRefresh = false
@@ -521,8 +568,20 @@ export class GitHubActionsService {
     if (!forceRefresh) {
       const cached = this.artifactCache.get(runId);
       if (cached) return cached;
+      const inflight = this.inflightArtifacts.get(runId);
+      if (inflight) return inflight;
     }
 
+    const request = this.loadArtifactData(runId);
+    this.inflightArtifacts.set(runId, request);
+    try {
+      return await request;
+    } finally {
+      this.inflightArtifacts.delete(runId);
+    }
+  }
+
+  private async loadArtifactData(runId: number): Promise<ParsedArtifactData> {
     const cfg = assertConfigured();
     const artifacts = await this.listArtifactsForRun(cfg, runId);
     const activeArtifacts = artifacts.filter((a) => !a.expired);
@@ -540,9 +599,13 @@ export class GitHubActionsService {
     }
 
     const target =
-      activeArtifacts.find((a) =>
-        a.name.toLowerCase().includes("healthcare-leads")
-      ) || activeArtifacts[0];
+      activeArtifacts.find((a) => {
+        const lower = a.name.toLowerCase();
+        return (
+          lower.includes("business-leads") ||
+          lower.includes("healthcare-leads")
+        );
+      }) || activeArtifacts[0];
 
     const zipRes = await githubFetch(
       cfg,
@@ -705,20 +768,20 @@ export class GitHubActionsService {
       const primaryCategory = String(row.primary_category || "").trim();
       const searchCategory = String(row.search_category || row.category || "").trim();
       const pincode = String(row.pincode || "").trim();
-      const city = String(
-        row.city || row.area || (pincode ? `Indore (${pincode})` : "")
-      ).trim();
+      const city = String(row.city || row.area || "").trim();
+      const placeUrl = normalizeOptionalField(row.place_url);
 
       return {
         s_no: Number(row.s_no) || idx + 1,
         business_name: String(row.business_name || row.name || "").trim(),
-        category: primaryCategory || searchCategory || "Uncategorized",
+        category: primaryCategory || searchCategory || "",
         primary_category: primaryCategory,
         search_category: searchCategory,
         city,
         pincode,
         phone_number: normalizeOptionalField(row.phone_number || row.phone),
-        website: normalizeOptionalField(row.website),
+        email: normalizeEmail(row.email || row.email_address),
+        website: normalizeWebsite(row.website),
         address: normalizeOptionalField(row.address),
         area: String(row.area || "").trim(),
         rating:
@@ -731,7 +794,9 @@ export class GitHubActionsService {
           row.reviews_count !== ""
             ? String(row.reviews_count)
             : "",
-        place_url: normalizeOptionalField(row.place_url),
+        source:
+          normalizeOptionalField(row.source) || (placeUrl ? "Google Maps" : ""),
+        place_url: placeUrl,
         crawled_at: String(row.crawled_at || "").trim(),
       };
     });
@@ -768,6 +833,35 @@ function normalizeOptionalField(value: unknown): string {
   return str;
 }
 
+function normalizeEmail(value: unknown): string {
+  const str = normalizeOptionalField(value);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str) ? str : "";
+}
+
+function normalizeWebsite(value: unknown): string {
+  const raw = normalizeOptionalField(value);
+  if (!raw) return "";
+
+  // Google Maps responses sometimes wrap the site in a /url?q=... redirect.
+  if (raw.startsWith("/url?")) {
+    const match = /[?&]q=([^&]+)/.exec(raw);
+    if (match) {
+      try {
+        const target = decodeURIComponent(match[1]);
+        if (/^https?:\/\//i.test(target)) return target;
+      } catch {
+        // Fall through to the raw value.
+      }
+    }
+  }
+
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/.*)?$/i.test(raw)) {
+    return `https://${raw}`;
+  }
+  return raw;
+}
+
 const EXPORT_COLUMNS: Array<{ key: keyof NormalizedLead; header: string; width: number }> = [
   { key: "s_no", header: "S.No", width: 8 },
   { key: "business_name", header: "Business Name", width: 32 },
@@ -775,16 +869,22 @@ const EXPORT_COLUMNS: Array<{ key: keyof NormalizedLead; header: string; width: 
   { key: "city", header: "City", width: 18 },
   { key: "pincode", header: "PIN Code", width: 12 },
   { key: "phone_number", header: "Phone Number", width: 18 },
+  { key: "email", header: "Email", width: 28 },
   { key: "website", header: "Website", width: 32 },
   { key: "address", header: "Address", width: 44 },
   { key: "rating", header: "Rating", width: 10 },
   { key: "reviews_count", header: "Reviews", width: 10 },
+  { key: "source", header: "Source", width: 16 },
   { key: "place_url", header: "Google Maps URL", width: 40 },
   { key: "crawled_at", header: "Crawled At", width: 24 },
 ];
 
 function escapeCsvCell(value: unknown): string {
-  const str = String(value ?? "");
+  let str = String(value ?? "");
+  // Neutralize spreadsheet formula triggers in scraped business data.
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

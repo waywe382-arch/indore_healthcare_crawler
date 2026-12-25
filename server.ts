@@ -1,5 +1,6 @@
 import express from "express";
 import fs from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -240,7 +241,36 @@ app.get("/api/results", async (req, res) => {
   }
 });
 
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "API endpoint not found." });
+});
+
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent || !req.path.startsWith("/api")) {
+      next(err);
+      return;
+    }
+    const e = err as { type?: string; status?: number };
+    if (e.type === "entity.too.large") {
+      res.status(413).json({ error: "Request body is too large." });
+      return;
+    }
+    if (e.type === "entity.parse.failed" || (err instanceof SyntaxError && e.status === 400)) {
+      res.status(400).json({ error: "Request body must be valid JSON." });
+      return;
+    }
+    res.status(500).json({ error: "Unexpected server error." });
+  }
+);
+
 async function startServer() {
+  const httpServer = createHttpServer(app);
   const clientDist = path.join(rootDir, "dist", "client");
   const isProduction =
     process.env.NODE_ENV === "production" || (isDist && fs.existsSync(clientDist));
@@ -248,7 +278,12 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        // Serve the HMR WebSocket on this HTTP server so the browser connects
+        // through the same origin instead of Vite's standalone 24678 port.
+        ws: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -259,7 +294,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`LeadForge server listening on http://${HOST}:${PORT}`);
   });
 }

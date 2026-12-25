@@ -1,15 +1,8 @@
-﻿import { apiUrl } from "./lib/api";
 import { useCallback, useEffect, useState } from "react";
-import {
-  Activity,
-  Database,
-  LayoutDashboard,
-  Menu,
-  PlayCircle,
-  Settings,
-  X,
-} from "lucide-react";
+import { Menu } from "lucide-react";
+import { api } from "./lib/api";
 import type {
+  ApiStatus,
   AvailableRunSummary,
   DashboardStats,
   GitHubConfigStatus,
@@ -17,11 +10,9 @@ import type {
   NavPage,
   ResultsPayload,
 } from "./types";
-import { DashboardView } from "./components/DashboardView";
-import { ScraperView } from "./components/ScraperView";
-import { JobsView } from "./components/JobsView";
-import { ResultsView } from "./components/ResultsView";
-import { ConfigView } from "./components/ConfigView";
+import { AppSidebar, LeadForgeMark } from "./components/AppSidebar";
+import { LiveScraperPage } from "./components/LiveScraperPage";
+import { ScrapedResultsPage } from "./components/ScrapedResultsPage";
 
 const EMPTY_STATS: DashboardStats = {
   total_jobs: 0,
@@ -32,27 +23,34 @@ const EMPTY_STATS: DashboardStats = {
   total_businesses_collected: 0,
 };
 
-const NAV_ITEMS: Array<{
-  id: NavPage;
-  label: string;
-  Icon: typeof LayoutDashboard;
-}> = [
-  { id: "dashboard", label: "Dashboard", Icon: LayoutDashboard },
-  { id: "scraper", label: "Scraper", Icon: PlayCircle },
-  { id: "jobs", label: "Job Monitoring", Icon: Activity },
-  { id: "results", label: "Results", Icon: Database },
-  { id: "configuration", label: "Configuration", Icon: Settings },
-];
+function parsePageFromLocation(): NavPage {
+  const pageParam = new URLSearchParams(window.location.search).get("page");
+  if (pageParam === "results") return "results";
+  if (window.location.hash.replace(/^#\/?/, "") === "results") return "results";
+  return "scraper";
+}
+
+function buildPageUrl(page: NavPage): URL {
+  const url = new URL(window.location.href);
+  url.hash = "";
+  if (page === "results") url.searchParams.set("page", "results");
+  else url.searchParams.delete("page");
+  return url;
+}
 
 export default function App() {
-  const [activePage, setActivePage] = useState<NavPage>("dashboard");
+  const [activePage, setActivePage] = useState<NavPage>(() =>
+    parsePageFromLocation()
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [config, setConfig] = useState<GitHubConfigStatus | null>(null);
+  const [configChecked, setConfigChecked] = useState(false);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [jobsLoading, setJobsLoading] = useState(true);
   const [jobsError, setJobsError] = useState<string | null>(null);
+  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
 
   const [results, setResults] = useState<ResultsPayload | null>(null);
   const [availableRuns, setAvailableRuns] = useState<AvailableRunSummary[]>([]);
@@ -60,14 +58,46 @@ export default function App() {
   const [resultsLoading, setResultsLoading] = useState(false);
   const [resultsError, setResultsError] = useState<string | null>(null);
 
+  useEffect(() => {
+    function handlePopState() {
+      setActivePage(parsePageFromLocation());
+      setMobileMenuOpen(false);
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  // Legacy #/results links are rewritten to ?page=results so the page route is
+  // never treated as an element id by hash-scrolling scripts.
+  useEffect(() => {
+    if (!window.location.hash) return;
+    window.history.replaceState(
+      null,
+      "",
+      buildPageUrl(parsePageFromLocation())
+    );
+  }, []);
+
+  const navigate = useCallback((page: NavPage) => {
+    setMobileMenuOpen(false);
+    setActivePage(page);
+    window.scrollTo(0, 0);
+    const nextUrl = buildPageUrl(page);
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    const nextPath = `${nextUrl.pathname}${nextUrl.search}`;
+    if (window.location.hash || currentPath !== nextPath) {
+      window.history.pushState({ page }, "", nextUrl);
+    }
+  }, []);
+
   const fetchConfig = useCallback(async () => {
     try {
-      const res = await fetch(apiUrl("/api/config"));
-      if (res.ok) {
-        setConfig((await res.json()) as GitHubConfigStatus);
-      }
+      const data = await api.getConfig();
+      setConfig(data);
     } catch {
-      // Keep previous config state on transient network errors.
+      setConfig(null);
+    } finally {
+      setConfigChecked(true);
     }
   }, []);
 
@@ -75,23 +105,12 @@ export default function App() {
     if (!silent) setJobsLoading(true);
     setJobsError(null);
     try {
-      const res = await fetch(apiUrl("/api/jobs"));
-      const data = (await res.json()) as {
-        jobs?: JobRecord[];
-        stats?: DashboardStats;
-        error?: string;
-      };
-      if (!res.ok) {
-        setJobsError(data.error || "Unable to fetch GitHub Actions runs.");
-        return;
-      }
-      setJobs(Array.isArray(data.jobs) ? data.jobs : []);
+      const data = await api.getJobs();
+      setJobs(data.jobs);
       setStats(data.stats || EMPTY_STATS);
     } catch (err) {
       setJobsError(
-        err instanceof Error
-          ? err.message
-          : "Network error while loading jobs."
+        err instanceof Error ? err.message : "Unable to load scraping jobs."
       );
     } finally {
       setJobsLoading(false);
@@ -102,28 +121,17 @@ export default function App() {
     setResultsLoading(true);
     setResultsError(null);
     try {
-      const url =
-        runId && runId > 0
-          ? apiUrl(`/api/results?runId=${encodeURIComponent(String(runId))}`)
-          : apiUrl("/api/results");
-      const res = await fetch(url);
-      const data = (await res.json()) as ResultsPayload & { error?: string };
-      if (!res.ok) {
-        setResultsError(data.error || "Unable to load scraper artifact data.");
-        return;
-      }
+      const data = await api.getResults(runId);
       setResults(data);
       if (Array.isArray(data.available_runs)) {
         setAvailableRuns(data.available_runs);
       }
-      if (data.run_id !== null) {
+      if (data.run_id !== null && data.run_id !== undefined) {
         setSelectedRunId(data.run_id);
       }
     } catch (err) {
       setResultsError(
-        err instanceof Error
-          ? err.message
-          : "Network error while loading results."
+        err instanceof Error ? err.message : "Unable to load scraped results."
       );
     } finally {
       setResultsLoading(false);
@@ -135,16 +143,24 @@ export default function App() {
     void fetchJobs();
   }, [fetchConfig, fetchJobs]);
 
+  // Load the latest results the first time the Results page is opened.
   useEffect(() => {
-    if (activePage === "results" && results === null && !resultsLoading) {
-      void fetchResults(selectedRunId);
-    }
-  }, [activePage, results, resultsLoading, selectedRunId, fetchResults]);
+    if (activePage !== "results") return;
+    if (results !== null || resultsLoading || resultsError) return;
+    void fetchResults(selectedRunId);
+  }, [
+    activePage,
+    results,
+    resultsLoading,
+    resultsError,
+    selectedRunId,
+    fetchResults,
+  ]);
 
-  // Poll automatically when any GitHub Actions job is queued or running.
+  // Poll while any workflow run is queued or running.
   useEffect(() => {
     const hasActiveJob = jobs.some(
-      (j) => j.status === "Queued" || j.status === "Running"
+      (job) => job.status === "Queued" || job.status === "Running"
     );
     if (!hasActiveJob) return;
     const timer = window.setInterval(() => {
@@ -153,239 +169,129 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [jobs, fetchJobs]);
 
-  function handleNavigate(page: NavPage) {
-    setActivePage(page);
-    setMobileMenuOpen(false);
-  }
+  const handleJobDispatched = useCallback(
+    (job: JobRecord) => {
+      setJobs((prev) =>
+        prev.some((item) => item.job_id === job.job_id)
+          ? prev
+          : [job, ...prev]
+      );
+      setStats((prev) => ({
+        ...prev,
+        total_jobs: prev.total_jobs + 1,
+        queued_jobs: prev.queued_jobs + 1,
+      }));
+      setFocusedJobId(job.job_id);
+      window.setTimeout(() => {
+        void fetchJobs(true);
+      }, 4000);
+    },
+    [fetchJobs]
+  );
 
-  function handleViewResults(runId: number) {
-    setSelectedRunId(runId);
-    setActivePage("results");
-    setMobileMenuOpen(false);
-    void fetchResults(runId);
-  }
+  const handleCancelRun = useCallback(
+    async (runId: number) => {
+      await api.cancelJob(runId);
+      await fetchJobs(true);
+    },
+    [fetchJobs]
+  );
 
-  function handleJobDispatched(job: JobRecord) {
-    setJobs((prev) => [job, ...prev]);
-    setStats((prev) => ({
-      ...prev,
-      total_jobs: prev.total_jobs + 1,
-      queued_jobs: prev.queued_jobs + 1,
-    }));
-    window.setTimeout(() => {
-      void fetchJobs(true);
-    }, 3000);
-  }
+  const handleSelectRun = useCallback(
+    (runId: number) => {
+      setSelectedRunId(runId);
+      void fetchResults(runId);
+    },
+    [fetchResults]
+  );
 
-  async function handleCancelRun(runId: number) {
-    setJobsError(null);
-    const res = await fetch(apiUrl(`/api/jobs/${runId}/cancel`), { method: "POST" });
-    if (!res.ok) {
-      const data = (await res.json()) as { error?: string };
-      setJobsError(data.error || "Failed to cancel workflow run.");
-      return;
-    }
-    await fetchJobs(true);
-  }
+  const handleViewResults = useCallback(
+    (runId: number) => {
+      setSelectedRunId(runId);
+      navigate("results");
+      void fetchResults(runId);
+    },
+    [navigate, fetchResults]
+  );
 
-  const activeLabel =
-    NAV_ITEMS.find((item) => item.id === activePage)?.label || "Dashboard";
+  const refreshJobs = useCallback(async () => {
+    await fetchJobs();
+  }, [fetchJobs]);
+
+  const refreshResultsPage = useCallback(async () => {
+    await Promise.all([fetchJobs(true), fetchResults(selectedRunId)]);
+  }, [fetchJobs, fetchResults, selectedRunId]);
+
+  const apiStatus: ApiStatus = !configChecked
+    ? "checking"
+    : !config
+      ? "unreachable"
+      : config.configured
+        ? "connected"
+        : "not-configured";
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-[248px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[#E2E8F0] lg:bg-white">
-        <div className="flex h-[60px] items-center gap-2.5 border-b border-[#E2E8F0] px-5">
-          <svg
-            width="24"
-            height="24"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-            className="shrink-0"
+    <div className="flex min-h-screen bg-background text-foreground">
+      <AppSidebar
+        activePage={activePage}
+        mobileOpen={mobileMenuOpen}
+        onNavigate={navigate}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex h-14 items-center gap-2.5 border-b border-border bg-surface px-4 md:hidden">
+          <button
+            type="button"
+            aria-label="Open navigation menu"
+            onClick={() => setMobileMenuOpen(true)}
+            className="rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
-            <rect width="24" height="24" rx="6" fill="#0F172A" />
-            <path
-              d="M7 7.5H12.5V11H9.8V16.5H7V7.5Z"
-              fill="#FFFFFF"
-            />
-            <path d="M13.5 11H17L14.5 16.5H11.5L13.5 11Z" fill="#60A5FA" />
-          </svg>
-          <span className="font-[family-name:var(--font-display)] text-[17px] font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
+            <Menu className="h-5 w-5" aria-hidden="true" />
+          </button>
+          <LeadForgeMark className="h-7 w-7" />
+          <span className="font-display text-base font-bold tracking-tight text-foreground">
             LeadForge
           </span>
         </div>
 
-        <nav className="flex-1 space-y-1 p-3" aria-label="Primary navigation">
-          {NAV_ITEMS.map(({ id, label, Icon }) => {
-            const active = activePage === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => handleNavigate(id)}
-                className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-[14px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] ${
-                  active
-                    ? "bg-[#EFF6FF] text-[#1D4ED8]"
-                    : "text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="border-t border-[#E2E8F0] p-4 text-[12px] text-[#475569]">
-          <div className="font-medium text-[#0F172A]">GitHub Actions</div>
-          <div className="mt-1 font-mono text-[11px] text-[#64748B] truncate">
-            {config ? `${config.owner}/${config.repo}` : "Checking connection..."}
-          </div>
-          <div className="mt-1 text-[11px]">
-            {config?.configured
-              ? "Connected via server secret"
-              : "Setup required (GITHUB_TOKEN)"}
-          </div>
-        </div>
-      </aside>
-
-      {/* Mobile Drawer */}
-      {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <button
-            type="button"
-            aria-label="Close navigation menu"
-            onClick={() => setMobileMenuOpen(false)}
-            className="fixed inset-0 bg-[#0F172A]/30"
-          />
-          <aside className="relative z-10 flex w-[264px] max-w-[82vw] flex-col bg-white border-r border-[#E2E8F0]">
-            <div className="flex h-[60px] items-center justify-between border-b border-[#E2E8F0] px-5">
-              <span className="font-[family-name:var(--font-display)] text-[17px] font-bold tracking-tight text-[#0F172A]">
-                LeadForge
-              </span>
-              <button
-                type="button"
-                aria-label="Close navigation"
-                onClick={() => setMobileMenuOpen(false)}
-                className="rounded-md p-1.5 text-[#475569] hover:bg-[#F1F5F9]"
-              >
-                <X className="h-5 w-5" aria-hidden="true" />
-              </button>
-            </div>
-            <nav className="flex-1 space-y-1 p-3" aria-label="Mobile navigation">
-              {NAV_ITEMS.map(({ id, label, Icon }) => {
-                const active = activePage === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => handleNavigate(id)}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-3 text-[14px] font-medium transition-colors whitespace-nowrap ${
-                      active
-                        ? "bg-[#EFF6FF] text-[#1D4ED8]"
-                        : "text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]"
-                    }`}
-                  >
-                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </aside>
-        </div>
-      )}
-
-      {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-[60px] items-center justify-between gap-4 border-b border-[#E2E8F0] bg-white px-4 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              aria-label="Open navigation menu"
-              onClick={() => setMobileMenuOpen(true)}
-              className="rounded-md p-2 text-[#475569] hover:bg-[#F1F5F9] lg:hidden"
-            >
-              <Menu className="h-5 w-5" aria-hidden="true" />
-            </button>
-            <div className="flex items-center gap-2 text-[13px] min-w-0">
-              <span className="text-[#64748B] whitespace-nowrap">LeadForge</span>
-              <span className="text-[#CBD5E1]" aria-hidden="true">
-                /
-              </span>
-              <span className="font-medium text-[#0F172A] truncate">
-                {activeLabel}
-              </span>
-            </div>
-          </div>
-
-          {activePage !== "scraper" && (
-            <button
-              type="button"
-              onClick={() => handleNavigate("scraper")}
-              className="rounded-md bg-[#1D4ED8] px-3.5 py-2 text-[13px] font-medium text-white transition-colors hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] whitespace-nowrap shrink-0"
-            >
-              Start Scraping
-            </button>
-          )}
-        </header>
-
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {activePage === "dashboard" && (
-            <DashboardView
+        <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+          {activePage === "scraper" ? (
+            <LiveScraperPage
+              apiStatus={apiStatus}
               config={config}
-              stats={stats}
               jobs={jobs}
-              loading={jobsLoading}
-              error={jobsError}
-              onRefresh={() => void fetchJobs()}
-              onNavigate={handleNavigate}
-              onViewResults={handleViewResults}
-            />
-          )}
-
-          {activePage === "scraper" && (
-            <ScraperView
-              config={config}
-              onJobDispatched={handleJobDispatched}
-              onNavigate={handleNavigate}
-            />
-          )}
-
-          {activePage === "jobs" && (
-            <JobsView
-              jobs={jobs}
-              configured={Boolean(config?.configured)}
-              loading={jobsLoading}
-              error={jobsError}
-              onRefresh={() => void fetchJobs()}
-              onViewResults={handleViewResults}
+              jobsLoading={jobsLoading}
+              jobsError={jobsError}
+              focusedJobId={focusedJobId}
+              onFocusJob={(jobId) => setFocusedJobId(jobId)}
+              onRefreshJobs={refreshJobs}
               onCancelRun={handleCancelRun}
+              onJobDispatched={handleJobDispatched}
+              onViewResults={handleViewResults}
             />
-          )}
-
-          {activePage === "results" && (
-            <ResultsView
-              configured={Boolean(config?.configured)}
+          ) : (
+            <ScrapedResultsPage
+              apiStatus={apiStatus}
+              config={config}
+              jobs={jobs}
+              stats={stats}
+              jobsLoading={jobsLoading}
+              jobsError={jobsError}
               results={results}
               availableRuns={availableRuns}
               selectedRunId={selectedRunId}
-              loading={resultsLoading}
-              error={resultsError}
-              onSelectRun={(runId) => {
-                setSelectedRunId(runId);
-                void fetchResults(runId);
-              }}
-              onRefresh={() => void fetchResults(selectedRunId)}
+              resultsLoading={resultsLoading}
+              resultsError={resultsError}
+              onRefresh={refreshResultsPage}
+              onRetryResults={() => void fetchResults(selectedRunId)}
+              onSelectRun={handleSelectRun}
+              onViewResults={handleViewResults}
+              onOpenScraper={() => navigate("scraper")}
             />
           )}
-
-          {activePage === "configuration" && <ConfigView config={config} />}
         </main>
       </div>
     </div>
   );
 }
-
-

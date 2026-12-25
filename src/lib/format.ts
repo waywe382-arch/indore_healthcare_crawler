@@ -1,4 +1,6 @@
-export function isSafeHttpUrl(raw: string | null | undefined): boolean {
+export const NOT_AVAILABLE = "Not available";
+
+export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
   if (!raw) return false;
   try {
     const url = new URL(raw);
@@ -6,6 +8,16 @@ export function isSafeHttpUrl(raw: string | null | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+export function isEmailAddress(raw: string | null | undefined): raw is string {
+  return Boolean(raw && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw.trim()));
+}
+
+export function cleanText(value: unknown): string | null {
+  const str = String(value ?? "").trim();
+  if (!str || str === "—") return null;
+  return str;
 }
 
 export function formatDateTime(iso: string | null | undefined): string {
@@ -17,6 +29,17 @@ export function formatDateTime(iso: string | null | undefined): string {
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+export function formatDate(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
   });
 }
 

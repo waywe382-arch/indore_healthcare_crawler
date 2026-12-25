@@ -1,48 +1,40 @@
 import { CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
 import type { JobStatus } from "../types";
 
-interface StatusBadgeProps {
-  status: JobStatus;
-}
-
-const STATUS_META: Record<
+const STATUS_STYLES: Record<
   JobStatus,
-  {
-    textClass: string;
-    Icon: typeof CheckCircle2;
-    spin?: boolean;
-  }
+  { container: string; Icon: typeof CheckCircle2; spin?: boolean }
 > = {
-  Completed: {
-    textClass: "text-[#15803D]",
-    Icon: CheckCircle2,
+  Queued: {
+    container: "border-warning/25 bg-warning-soft text-warning",
+    Icon: Clock,
   },
   Running: {
-    textClass: "text-[#1D4ED8]",
+    container: "border-primary/25 bg-primary-soft text-primary",
     Icon: Loader2,
     spin: true,
   },
-  Queued: {
-    textClass: "text-[#B45309]",
-    Icon: Clock,
+  Completed: {
+    container: "border-success/25 bg-success-soft text-success",
+    Icon: CheckCircle2,
   },
   Failed: {
-    textClass: "text-[#B91C1C]",
+    container: "border-danger/25 bg-danger-soft text-danger",
     Icon: XCircle,
   },
 };
 
-export function StatusLabel({ status }: StatusBadgeProps) {
-  const { textClass, Icon, spin } = STATUS_META[status];
+export function StatusBadge({ status }: { status: JobStatus }) {
+  const { container, Icon, spin } = STATUS_STYLES[status];
   return (
     <span
-      className={`inline-flex items-center gap-1.5 text-[13px] font-medium whitespace-nowrap ${textClass}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold leading-none whitespace-nowrap ${container}`}
     >
       <Icon
-        className={`h-3.5 w-3.5 shrink-0 ${spin ? "animate-spin" : ""}`}
+        className={`h-3 w-3 shrink-0 ${spin ? "animate-spin" : ""}`}
         aria-hidden="true"
       />
-      <span>{status}</span>
+      {status}
     </span>
   );
 }

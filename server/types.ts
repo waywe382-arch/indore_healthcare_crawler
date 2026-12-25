@@ -62,11 +62,13 @@ export interface NormalizedLead {
   city: string;
   pincode: string;
   phone_number: string;
+  email: string;
   website: string;
   address: string;
   area: string;
   rating: string | number;
   reviews_count: string | number;
+  source: string;
   place_url: string;
   crawled_at: string;
 }
