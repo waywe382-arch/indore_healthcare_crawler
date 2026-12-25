@@ -1,5 +1,6 @@
 import express from "express";
 import fs from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -241,6 +242,7 @@ app.get("/api/results", async (req, res) => {
 });
 
 async function startServer() {
+  const httpServer = createHttpServer(app);
   const clientDist = path.join(rootDir, "dist", "client");
   const isProduction =
     process.env.NODE_ENV === "production" || (isDist && fs.existsSync(clientDist));
@@ -248,7 +250,12 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        // Serve the HMR WebSocket on this HTTP server so the browser connects
+        // through the same origin instead of Vite's standalone 24678 port.
+        ws: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -259,7 +266,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`LeadForge server listening on http://${HOST}:${PORT}`);
   });
 }
