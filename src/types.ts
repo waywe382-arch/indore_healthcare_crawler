@@ -1,11 +1,14 @@
 export type JobStatus = "Queued" | "Running" | "Completed" | "Failed";
 
-export type NavPage =
-  | "dashboard"
-  | "scraper"
-  | "jobs"
-  | "results"
-  | "configuration";
+export type NavPage = "scraper" | "results";
+
+export type ApiStatus =
+  | "checking"
+  | "connected"
+  | "not-configured"
+  | "unreachable";
+
+export type DownloadFormat = "csv" | "xlsx" | "json";
 
 export interface GitHubConfigStatus {
   configured: boolean;
@@ -61,11 +64,13 @@ export interface NormalizedLead {
   city: string;
   pincode: string;
   phone_number: string;
+  email: string;
   website: string;
   address: string;
   area: string;
   rating: string | number;
   reviews_count: string | number;
+  source: string;
   place_url: string;
   crawled_at: string;
 }
@@ -81,6 +86,8 @@ export interface AvailableRunSummary {
 export interface ResultsPayload {
   configured?: boolean;
   run_id: number | null;
+  artifact_id?: number;
+  job_id?: string | null;
   artifact_name: string | null;
   source_file: string | null;
   categories: string[];
