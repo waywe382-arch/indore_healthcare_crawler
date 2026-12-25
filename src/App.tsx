@@ -286,7 +286,6 @@ export default function App() {
               onRefresh={refreshResultsPage}
               onRetryResults={() => void fetchResults(selectedRunId)}
               onSelectRun={handleSelectRun}
-              onViewResults={handleViewResults}
               onOpenScraper={() => navigate("scraper")}
             />
           )}

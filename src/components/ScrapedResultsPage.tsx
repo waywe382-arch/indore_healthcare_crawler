@@ -41,7 +41,6 @@ interface ScrapedResultsPageProps {
   onRefresh: () => Promise<void>;
   onRetryResults: () => void;
   onSelectRun: (runId: number) => void;
-  onViewResults: (runId: number) => void;
   onOpenScraper: () => void;
 }
 
@@ -73,7 +72,6 @@ export function ScrapedResultsPage({
   onRefresh,
   onRetryResults,
   onSelectRun,
-  onViewResults,
   onOpenScraper,
 }: ScrapedResultsPageProps) {
   const [refreshing, setRefreshing] = useState(false);
@@ -311,7 +309,6 @@ export function ScrapedResultsPage({
         <JobHistoryTable
           jobs={jobs}
           loading={jobsLoading}
-          onViewResults={onViewResults}
           onOpenDetails={setDetailsJob}
           onOpenScraper={onOpenScraper}
         />

@@ -1,12 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  ChevronDown,
-  Download,
-  Eye,
-  Play,
-} from "lucide-react";
+import { useState } from "react";
+import { Download, Eye, Loader2, Play } from "lucide-react";
 import { api } from "../lib/api";
-import type { DownloadFormat, JobRecord } from "../types";
+import type { JobRecord } from "../types";
 import { formatDateTime } from "../lib/format";
 import { StatusBadge } from "./StatusBadge";
 import { NotAvailable } from "./NotAvailable";
@@ -14,21 +9,23 @@ import { NotAvailable } from "./NotAvailable";
 interface JobHistoryTableProps {
   jobs: JobRecord[];
   loading: boolean;
-  onViewResults: (runId: number) => void;
   onOpenDetails: (job: JobRecord) => void;
   onOpenScraper: () => void;
 }
 
-const DOWNLOAD_FORMATS: Array<{ format: DownloadFormat; label: string }> = [
-  { format: "csv", label: "CSV (.csv)" },
-  { format: "xlsx", label: "Excel (.xlsx)" },
-  { format: "json", label: "JSON (.json)" },
-];
-
 const ACTION_BUTTON =
   "inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary-soft disabled:cursor-not-allowed disabled:text-subtle-foreground disabled:hover:bg-transparent";
 
-function DownloadMenu({
+function getFilenameFromHeader(
+  headerValue: string | null,
+  fallback: string
+): string {
+  if (!headerValue) return fallback;
+  const match = /filename="?([^";]+)"?/i.exec(headerValue);
+  return match?.[1]?.trim() || fallback;
+}
+
+function DownloadButton({
   runId,
   disabled,
   disabledReason,
@@ -37,124 +34,98 @@ function DownloadMenu({
   disabled: boolean;
   disabledReason: string;
 }) {
-  const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ top: number; left: number } | null>(
-    null
-  );
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    function handlePointerDown(event: MouseEvent) {
-      const target = event.target as Node;
-      if (
-        triggerRef.current?.contains(target) ||
-        menuRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOpen(false);
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    }
-    function close() {
-      setOpen(false);
-    }
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("resize", close);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("resize", close);
-    };
-  }, [open]);
+  const isDisabled = disabled || runId === null || downloading;
 
-  function toggle() {
-    if (open) {
-      setOpen(false);
+  async function handleDownload() {
+    if (runId === null || disabled || downloading) return;
+    setDownloading(true);
+    setDownloadError(null);
+    let response: Response;
+    try {
+      response = await fetch(api.downloadUrl(runId, "csv"));
+    } catch {
+      // Fall back to direct attachment link if fetch/blob download is blocked.
+      const link = document.createElement("a");
+      link.href = api.downloadUrl(runId, "csv");
+      link.download = `leadforge-run-${runId}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setDownloading(false);
       return;
     }
-    const trigger = triggerRef.current;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const width = 176;
-    const estimatedHeight = 124;
-    const top =
-      rect.bottom + 6 + estimatedHeight > window.innerHeight
-        ? Math.max(8, rect.top - estimatedHeight - 6)
-        : rect.bottom + 6;
-    const left = Math.min(
-      Math.max(8, rect.right - width),
-      window.innerWidth - width - 8
-    );
-    setPosition({ top, left });
-    setOpen(true);
+
+    try {
+      if (!response.ok) {
+        let message = `Download failed (HTTP ${response.status}).`;
+        try {
+          const data = (await response.json()) as { error?: unknown };
+          if (typeof data?.error === "string" && data.error) {
+            message = data.error;
+          }
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        setDownloadError(message);
+        return;
+      }
+
+      const blob = await response.blob();
+      const filename = getFilenameFromHeader(
+        response.headers.get("content-disposition"),
+        `leadforge-run-${runId}.csv`
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } finally {
+      setDownloading(false);
+    }
   }
 
-  const isDisabled = disabled || runId === null;
-
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        disabled={isDisabled}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title={isDisabled ? disabledReason : "Download this run's results"}
-        onClick={toggle}
-        className={ACTION_BUTTON}
-      >
+    <button
+      type="button"
+      disabled={isDisabled}
+      title={
+        downloadError
+          ? downloadError
+          : disabled || runId === null
+            ? disabledReason
+            : "Download this run's results (CSV)"
+      }
+      onClick={() => void handleDownload()}
+      className={
+        downloadError
+          ? `${ACTION_BUTTON} text-danger hover:bg-danger-soft`
+          : ACTION_BUTTON
+      }
+    >
+      {downloading ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+      ) : (
         <Download className="h-3.5 w-3.5" aria-hidden="true" />
-        Download
-        <ChevronDown
-          className={`h-3 w-3 transition-transform ${open ? "rotate-180" : ""}`}
-          aria-hidden="true"
-        />
-      </button>
-
-      {open && !isDisabled && position && runId !== null && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label="Download format"
-          style={{ top: position.top, left: position.left, width: 176 }}
-          className="fixed z-50 rounded-xl border border-border bg-surface p-1 shadow-xl"
-        >
-          {DOWNLOAD_FORMATS.map((item) => (
-            <a
-              key={item.format}
-              role="menuitem"
-              href={api.downloadUrl(runId, item.format)}
-              download
-              onClick={() => setOpen(false)}
-              className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] text-foreground transition-colors hover:bg-muted"
-            >
-              <Download
-                className="h-3.5 w-3.5 text-subtle-foreground"
-                aria-hidden="true"
-              />
-              {item.label}
-            </a>
-          ))}
-        </div>
       )}
-    </>
+      {downloading
+        ? "Downloading..."
+        : downloadError
+          ? "Retry Download"
+          : "Download"}
+    </button>
   );
 }
 
 export function JobHistoryTable({
   jobs,
   loading,
-  onViewResults,
   onOpenDetails,
   onOpenScraper,
 }: JobHistoryTableProps) {
@@ -322,22 +293,7 @@ export function JobHistoryTable({
                 </td>
                 <td className="sticky right-0 z-[1] border-l border-border bg-surface px-5 py-3.5 shadow-[-8px_0_10px_-10px_rgba(11,27,51,0.25)] group-hover:bg-muted sm:px-6">
                   <div className="flex items-center justify-end gap-2 whitespace-nowrap">
-                    <button
-                      type="button"
-                      disabled={!canViewResults}
-                      title={
-                        canViewResults
-                          ? "Open collected businesses for this run"
-                          : unavailableReason
-                      }
-                      onClick={() => {
-                        if (job.run_id !== null) onViewResults(job.run_id);
-                      }}
-                      className={ACTION_BUTTON}
-                    >
-                      View Results
-                    </button>
-                    <DownloadMenu
+                    <DownloadButton
                       runId={job.run_id}
                       disabled={!canViewResults}
                       disabledReason={unavailableReason}
