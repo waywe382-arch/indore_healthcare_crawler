@@ -196,10 +196,9 @@ export function ScrapedResultsPage({
   const runNotInOptions =
     activeRunId !== null &&
     !availableRuns.some((run) => run.run_id === activeRunId);
-  const canExport =
-    activeRunId !== null && leads.length > 0 && !resultsLoading;
   const resultsReadyForRun =
     results !== null && results.run_id === activeRunId && !resultsLoading;
+  const canExport = resultsReadyForRun && leads.length > 0;
 
   const runDisplay =
     activeRunId === null

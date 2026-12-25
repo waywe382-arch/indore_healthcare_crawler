@@ -189,16 +189,23 @@ export function validateScrapeInputs(
     );
   }
 
-  let cities: string[] = [];
-  if (Array.isArray(citiesRaw)) {
-    cities = Array.from(
-      new Set(
-        citiesRaw
-          .filter((x): x is string => typeof x === "string")
-          .map(sanitizeInputValue)
-          .filter(Boolean)
-      )
-    );
+  if (!Array.isArray(citiesRaw)) {
+    throw Object.assign(new Error("Cities must be an array of strings."), {
+      statusCode: 400,
+    });
+  }
+  const cities = Array.from(
+    new Set(
+      citiesRaw
+        .filter((x): x is string => typeof x === "string")
+        .map(sanitizeInputValue)
+        .filter(Boolean)
+    )
+  );
+  if (cities.length === 0) {
+    throw Object.assign(new Error("Enter at least one city."), {
+      statusCode: 400,
+    });
   }
   if (cities.length > 30) {
     throw Object.assign(
@@ -873,7 +880,11 @@ const EXPORT_COLUMNS: Array<{ key: keyof NormalizedLead; header: string; width: 
 ];
 
 function escapeCsvCell(value: unknown): string {
-  const str = String(value ?? "");
+  let str = String(value ?? "");
+  // Neutralize spreadsheet formula triggers in scraped business data.
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

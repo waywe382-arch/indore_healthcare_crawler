@@ -241,6 +241,34 @@ app.get("/api/results", async (req, res) => {
   }
 });
 
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "API endpoint not found." });
+});
+
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent || !req.path.startsWith("/api")) {
+      next(err);
+      return;
+    }
+    const e = err as { type?: string; status?: number };
+    if (e.type === "entity.too.large") {
+      res.status(413).json({ error: "Request body is too large." });
+      return;
+    }
+    if (e.type === "entity.parse.failed" || (err instanceof SyntaxError && e.status === 400)) {
+      res.status(400).json({ error: "Request body must be valid JSON." });
+      return;
+    }
+    res.status(500).json({ error: "Unexpected server error." });
+  }
+);
+
 async function startServer() {
   const httpServer = createHttpServer(app);
   const clientDist = path.join(rootDir, "dist", "client");

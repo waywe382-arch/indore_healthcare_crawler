@@ -81,6 +81,7 @@ export default function App() {
   const navigate = useCallback((page: NavPage) => {
     setMobileMenuOpen(false);
     setActivePage(page);
+    window.scrollTo(0, 0);
     const nextUrl = buildPageUrl(page);
     const currentPath = `${window.location.pathname}${window.location.search}`;
     const nextPath = `${nextUrl.pathname}${nextUrl.search}`;

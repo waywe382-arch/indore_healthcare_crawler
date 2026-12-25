@@ -321,7 +321,7 @@ export function JobHistoryTable({
                   )}
                 </td>
                 <td className="sticky right-0 z-[1] border-l border-border bg-surface px-5 py-3.5 shadow-[-8px_0_10px_-10px_rgba(11,27,51,0.25)] group-hover:bg-muted sm:px-6">
-                  <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                  <div className="flex items-center justify-end gap-2 whitespace-nowrap">
                     <button
                       type="button"
                       disabled={!canViewResults}
