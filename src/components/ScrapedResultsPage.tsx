@@ -227,7 +227,9 @@ export function ScrapedResultsPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <ApiStatusBadge status={apiStatus} config={config} />
+          {apiStatus !== "not-configured" && (
+            <ApiStatusBadge status={apiStatus} config={config} />
+          )}
           <button
             type="button"
             onClick={() => void handleRefreshAll()}
@@ -243,7 +245,9 @@ export function ScrapedResultsPage({
         </div>
       </header>
 
-      <ConnectionNotice status={apiStatus} config={config} />
+      {apiStatus !== "not-configured" && (
+        <ConnectionNotice status={apiStatus} config={config} />
+      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {summaryCards.map(({ label, value, Icon, iconClass }) => (
