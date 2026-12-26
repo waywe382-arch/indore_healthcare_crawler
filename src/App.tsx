@@ -281,8 +281,6 @@ export default function App() {
             />
           ) : activePage === "results" ? (
             <ScrapedResultsPage
-              apiStatus={apiStatus}
-              config={config}
               jobs={jobs}
               stats={stats}
               jobsLoading={jobsLoading}

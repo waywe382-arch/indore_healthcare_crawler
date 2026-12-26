@@ -12,23 +12,18 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import type {
-  ApiStatus,
   AvailableRunSummary,
   DashboardStats,
   DownloadFormat,
-  GitHubConfigStatus,
   JobRecord,
   ResultsPayload,
 } from "../types";
 import { formatDate } from "../lib/format";
-import { ApiStatusBadge, ConnectionNotice } from "./ApiStatusBadge";
 import { BusinessTable } from "./BusinessTable";
 import { JobHistoryTable } from "./JobHistoryTable";
 import { JobDetailsDialog } from "./JobDetailsDialog";
 
 interface ScrapedResultsPageProps {
-  apiStatus: ApiStatus;
-  config: GitHubConfigStatus | null;
   jobs: JobRecord[];
   stats: DashboardStats;
   jobsLoading: boolean;
@@ -58,8 +53,6 @@ const EXPORT_FORMATS: Array<{ format: DownloadFormat; label: string }> = [
 ];
 
 export function ScrapedResultsPage({
-  apiStatus,
-  config,
   jobs,
   stats,
   jobsLoading,
@@ -225,9 +218,6 @@ export function ScrapedResultsPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {apiStatus !== "not-configured" && (
-            <ApiStatusBadge status={apiStatus} config={config} />
-          )}
           <button
             type="button"
             onClick={() => void handleRefreshAll()}
@@ -242,10 +232,6 @@ export function ScrapedResultsPage({
           </button>
         </div>
       </header>
-
-      {apiStatus !== "not-configured" && (
-        <ConnectionNotice status={apiStatus} config={config} />
-      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {summaryCards.map(({ label, value, Icon, iconClass }) => (
