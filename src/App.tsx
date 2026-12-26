@@ -13,6 +13,7 @@ import type {
 import { AppSidebar, LeadForgeMark } from "./components/AppSidebar";
 import { LiveScraperPage } from "./components/LiveScraperPage";
 import { ScrapedResultsPage } from "./components/ScrapedResultsPage";
+import { AboutUsPage } from "./components/AboutUsPage";
 
 const EMPTY_STATS: DashboardStats = {
   total_jobs: 0,
@@ -25,16 +26,24 @@ const EMPTY_STATS: DashboardStats = {
 
 function parsePageFromLocation(): NavPage {
   const pageParam = new URLSearchParams(window.location.search).get("page");
+  if (pageParam === "scraper") return "scraper";
   if (pageParam === "results") return "results";
-  if (window.location.hash.replace(/^#\/?/, "") === "results") return "results";
-  return "scraper";
+  if (pageParam === "about") return "about";
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  if (hash === "scraper") return "scraper";
+  if (hash === "results") return "results";
+  if (hash === "about") return "about";
+  return "about";
 }
 
 function buildPageUrl(page: NavPage): URL {
   const url = new URL(window.location.href);
   url.hash = "";
-  if (page === "results") url.searchParams.set("page", "results");
-  else url.searchParams.delete("page");
+  if (page === "scraper" || page === "results") {
+    url.searchParams.set("page", page);
+  } else {
+    url.searchParams.delete("page");
+  }
   return url;
 }
 
@@ -270,7 +279,7 @@ export default function App() {
               onJobDispatched={handleJobDispatched}
               onViewResults={handleViewResults}
             />
-          ) : (
+          ) : activePage === "results" ? (
             <ScrapedResultsPage
               apiStatus={apiStatus}
               config={config}
@@ -287,6 +296,11 @@ export default function App() {
               onRetryResults={() => void fetchResults(selectedRunId)}
               onSelectRun={handleSelectRun}
               onOpenScraper={() => navigate("scraper")}
+            />
+          ) : (
+            <AboutUsPage
+              onOpenScraper={() => navigate("scraper")}
+              onOpenResults={() => navigate("results")}
             />
           )}
         </main>

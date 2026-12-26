@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Database, PlayCircle, X } from "lucide-react";
+import { Database, Info, PlayCircle, X } from "lucide-react";
 import type { NavPage } from "../types";
 
 const FOCUSABLE =
@@ -17,6 +17,7 @@ const NAV_ITEMS: Array<{
   label: string;
   Icon: typeof PlayCircle;
 }> = [
+  { id: "about", label: "About Us", Icon: Info },
   { id: "scraper", label: "Live Scraper", Icon: PlayCircle },
   { id: "results", label: "Scraped Results", Icon: Database },
 ];

@@ -1,6 +1,6 @@
 export type JobStatus = "Queued" | "Running" | "Completed" | "Failed";
 
-export type NavPage = "scraper" | "results";
+export type NavPage = "scraper" | "results" | "about";
 
 export type ApiStatus =
   | "checking"
