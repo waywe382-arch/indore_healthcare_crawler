@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Database, Info, PlayCircle, X } from "lucide-react";
+import { Info, PlayCircle, X } from "lucide-react";
 import type { NavPage } from "../types";
 
 const FOCUSABLE =
@@ -17,17 +17,26 @@ const NAV_ITEMS: Array<{
   label: string;
   Icon: typeof PlayCircle;
 }> = [
-  { id: "about", label: "About Us", Icon: Info },
   { id: "scraper", label: "Live Scraper", Icon: PlayCircle },
-  { id: "results", label: "Scraped Results", Icon: Database },
+  { id: "about", label: "About Us", Icon: Info },
 ];
 
-export function LeadForgeMark({ className = "h-8 w-8" }: { className?: string }) {
+export function LeadForgeMark({
+  className = "h-8 w-8",
+}: {
+  className?: string;
+}) {
   return (
     <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
       <rect width="32" height="32" rx="9" fill="var(--color-foreground)" />
-      <path d="M9 9.5h7.2v4.4h-3.4v8.6H9V9.5Z" fill="var(--color-primary-foreground)" />
-      <path d="M18.2 14.2h4.4l-3.5 8.3h-4.2l3.3-8.3Z" fill="var(--color-primary)" />
+      <path
+        d="M9 9.5h7.2v4.4h-3.4v8.6H9V9.5Z"
+        fill="var(--color-primary-foreground)"
+      />
+      <path
+        d="M18.2 14.2h4.4l-3.5 8.3h-4.2l3.3-8.3Z"
+        fill="var(--color-primary)"
+      />
     </svg>
   );
 }

@@ -1,4 +1,18 @@
-export type JobStatus = "Queued" | "Running" | "Completed" | "Failed";
+export type ActiveJobStatusKey =
+  | "preparing"
+  | "queued"
+  | "running"
+  | "processing"
+  | "completed"
+  | "failed";
+
+export type ActiveJobStatusLabel =
+  | "Preparing your search"
+  | "Queued"
+  | "Scraping in progress"
+  | "Processing results"
+  | "Completed"
+  | "Failed";
 
 export interface GitHubConfigStatus {
   configured: boolean;
@@ -8,7 +22,7 @@ export interface GitHubConfigStatus {
   workflow_file: string;
   branch: string;
   has_token: boolean;
-  default_pincode_count: number;
+  max_results_per_combination: number;
   repo_files: {
     scraper_exists: boolean;
     workflow_exists: boolean;
@@ -16,71 +30,61 @@ export interface GitHubConfigStatus {
   };
 }
 
-export interface TrackedDispatch {
+export interface PersistedLockRecord {
   job_id: string;
+  status_key: ActiveJobStatusKey;
   categories: string[];
   cities: string[];
-  created_at: string;
-  matched_run_id?: number;
+  started_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  run_id: number | null;
+  run_number: number | null;
+  github_run_url: string | null;
+  results_count: number | null;
+  csv_ready: boolean;
+  csv_filename: string | null;
+  error_message: string | null;
+  acknowledged: boolean;
 }
 
-export interface JobRecord {
+export interface ActiveJobState {
   job_id: string;
   run_id: number | null;
   run_number: number | null;
-  status: JobStatus;
-  raw_status: string;
-  raw_conclusion: string | null;
+  status_key: ActiveJobStatusKey;
+  status_label: ActiveJobStatusLabel;
+  status_message: string;
   categories: string[];
   cities: string[];
-  event: string;
-  started_at: string | null;
+  started_at: string;
   completed_at: string | null;
   github_run_url: string | null;
-  has_artifacts: boolean;
-  artifact_name: string | null;
-  artifact_expired: boolean;
-  leads_count: number | null;
+  results_count: number | null;
+  csv_ready: boolean;
+  csv_filename: string | null;
   error_message: string | null;
+  can_cancel: boolean;
 }
 
-export interface DashboardStats {
-  total_jobs: number;
-  completed_jobs: number;
-  running_jobs: number;
-  queued_jobs: number;
-  failed_jobs: number;
-  total_businesses_collected: number;
+export interface ActiveJobResponse {
+  configured: boolean;
+  missing_env_vars: string[];
+  locked: boolean;
+  lock_message: string | null;
+  job: ActiveJobState | null;
 }
 
-export interface NormalizedLead {
-  s_no: number;
-  business_name: string;
-  category: string;
-  primary_category: string;
-  search_category: string;
-  city: string;
-  pincode: string;
-  phone_number: string;
-  email: string;
-  website: string;
-  address: string;
-  area: string;
-  rating: string | number;
-  reviews_count: string | number;
-  source: string;
-  place_url: string;
-  crawled_at: string;
-}
-
-export interface ParsedArtifactData {
+export interface ExtractedCsvArtifact {
   run_id: number;
   artifact_id: number;
   artifact_name: string;
   job_id: string | null;
   categories: string[];
   cities: string[];
-  leads: NormalizedLead[];
+  results_count: number;
+  csv_buffer: Buffer;
+  filename: string;
   source_file: string;
   fetched_at: string;
 }

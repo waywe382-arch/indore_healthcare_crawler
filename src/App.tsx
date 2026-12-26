@@ -2,49 +2,38 @@ import { useCallback, useEffect, useState } from "react";
 import { Menu } from "lucide-react";
 import { api } from "./lib/api";
 import type {
+  ActiveJobState,
   ApiStatus,
-  AvailableRunSummary,
-  DashboardStats,
   GitHubConfigStatus,
-  JobRecord,
   NavPage,
-  ResultsPayload,
 } from "./types";
 import { AppSidebar, LeadForgeMark } from "./components/AppSidebar";
 import { LiveScraperPage } from "./components/LiveScraperPage";
-import { ScrapedResultsPage } from "./components/ScrapedResultsPage";
 import { AboutUsPage } from "./components/AboutUsPage";
-
-const EMPTY_STATS: DashboardStats = {
-  total_jobs: 0,
-  completed_jobs: 0,
-  running_jobs: 0,
-  queued_jobs: 0,
-  failed_jobs: 0,
-  total_businesses_collected: 0,
-};
 
 function parsePageFromLocation(): NavPage {
   const pageParam = new URLSearchParams(window.location.search).get("page");
-  if (pageParam === "scraper") return "scraper";
-  if (pageParam === "results") return "results";
   if (pageParam === "about") return "about";
-  const hash = window.location.hash.replace(/^#\/?/, "");
-  if (hash === "scraper") return "scraper";
-  if (hash === "results") return "results";
-  if (hash === "about") return "about";
-  return "about";
+  if (window.location.hash.replace(/^#\/?/, "") === "about") return "about";
+  return "scraper";
 }
 
 function buildPageUrl(page: NavPage): URL {
   const url = new URL(window.location.href);
   url.hash = "";
-  if (page === "scraper" || page === "results") {
-    url.searchParams.set("page", page);
-  } else {
-    url.searchParams.delete("page");
-  }
+  if (page === "about") url.searchParams.set("page", "about");
+  else url.searchParams.delete("page");
   return url;
+}
+
+function isPollingStatus(job: ActiveJobState | null): boolean {
+  if (!job) return false;
+  return (
+    job.status_key === "preparing" ||
+    job.status_key === "queued" ||
+    job.status_key === "running" ||
+    job.status_key === "processing"
+  );
 }
 
 export default function App() {
@@ -55,17 +44,12 @@ export default function App() {
 
   const [config, setConfig] = useState<GitHubConfigStatus | null>(null);
   const [configChecked, setConfigChecked] = useState(false);
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
-  const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
-  const [jobsLoading, setJobsLoading] = useState(true);
-  const [jobsError, setJobsError] = useState<string | null>(null);
-  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
 
-  const [results, setResults] = useState<ResultsPayload | null>(null);
-  const [availableRuns, setAvailableRuns] = useState<AvailableRunSummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
-  const [resultsLoading, setResultsLoading] = useState(false);
-  const [resultsError, setResultsError] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [lockMessage, setLockMessage] = useState<string | null>(null);
+  const [activeJob, setActiveJob] = useState<ActiveJobState | null>(null);
+  const [jobLoading, setJobLoading] = useState(true);
+  const [jobError, setJobError] = useState<string | null>(null);
 
   useEffect(() => {
     function handlePopState() {
@@ -76,8 +60,6 @@ export default function App() {
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
-  // Legacy #/results links are rewritten to ?page=results so the page route is
-  // never treated as an element id by hash-scrolling scripts.
   useEffect(() => {
     if (!window.location.hash) return;
     window.history.replaceState(
@@ -110,126 +92,84 @@ export default function App() {
     }
   }, []);
 
-  const fetchJobs = useCallback(async (silent = false) => {
-    if (!silent) setJobsLoading(true);
-    setJobsError(null);
+  const fetchActiveJob = useCallback(async (silent = false) => {
+    if (!silent) setJobLoading(true);
+    setJobError(null);
     try {
-      const data = await api.getJobs();
-      setJobs(data.jobs);
-      setStats(data.stats || EMPTY_STATS);
+      const data = await api.getActiveJob();
+      setLocked(Boolean(data.locked));
+      setLockMessage(data.lock_message || null);
+      setActiveJob(data.job || null);
     } catch (err) {
-      setJobsError(
-        err instanceof Error ? err.message : "Unable to load scraping jobs."
+      setJobError(
+        err instanceof Error
+          ? err.message
+          : "Unable to check active scraping job status."
       );
     } finally {
-      setJobsLoading(false);
-    }
-  }, []);
-
-  const fetchResults = useCallback(async (runId?: number | null) => {
-    setResultsLoading(true);
-    setResultsError(null);
-    try {
-      const data = await api.getResults(runId);
-      setResults(data);
-      if (Array.isArray(data.available_runs)) {
-        setAvailableRuns(data.available_runs);
-      }
-      if (data.run_id !== null && data.run_id !== undefined) {
-        setSelectedRunId(data.run_id);
-      }
-    } catch (err) {
-      setResultsError(
-        err instanceof Error ? err.message : "Unable to load scraped results."
-      );
-    } finally {
-      setResultsLoading(false);
+      setJobLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void fetchConfig();
-    void fetchJobs();
-  }, [fetchConfig, fetchJobs]);
+    void fetchActiveJob();
+  }, [fetchConfig, fetchActiveJob]);
 
-  // Load the latest results the first time the Results page is opened.
+  // Poll every 10 seconds while a job is active, and gently re-check lock state
+  // while the scraper page is open so concurrent users stay in sync.
   useEffect(() => {
-    if (activePage !== "results") return;
-    if (results !== null || resultsLoading || resultsError) return;
-    void fetchResults(selectedRunId);
-  }, [
-    activePage,
-    results,
-    resultsLoading,
-    resultsError,
-    selectedRunId,
-    fetchResults,
-  ]);
-
-  // Poll while any workflow run is queued or running.
-  useEffect(() => {
-    const hasActiveJob = jobs.some(
-      (job) => job.status === "Queued" || job.status === "Running"
-    );
-    if (!hasActiveJob) return;
+    if (!isPollingStatus(activeJob) && !locked) return;
     const timer = window.setInterval(() => {
-      void fetchJobs(true);
+      void fetchActiveJob(true);
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [jobs, fetchJobs]);
+  }, [activeJob, locked, fetchActiveJob]);
 
-  const handleJobDispatched = useCallback(
-    (job: JobRecord) => {
-      setJobs((prev) =>
-        prev.some((item) => item.job_id === job.job_id)
-          ? prev
-          : [job, ...prev]
+  const handleJobStarted = useCallback(
+    (job: ActiveJobState) => {
+      setLocked(true);
+      setLockMessage(
+        "A scraping task is currently in progress. Please wait until it finishes."
       );
-      setStats((prev) => ({
-        ...prev,
-        total_jobs: prev.total_jobs + 1,
-        queued_jobs: prev.queued_jobs + 1,
-      }));
-      setFocusedJobId(job.job_id);
+      setActiveJob(job);
       window.setTimeout(() => {
-        void fetchJobs(true);
+        void fetchActiveJob(true);
       }, 4000);
     },
-    [fetchJobs]
+    [fetchActiveJob]
+  );
+
+  const handleConflictDetected = useCallback(
+    (message: string, job?: ActiveJobState | null) => {
+      setLocked(true);
+      setLockMessage(message);
+      if (job) setActiveJob(job);
+      void fetchActiveJob(true);
+    },
+    [fetchActiveJob]
+  );
+
+  const handleJobAcknowledged = useCallback(
+    async (jobId: string) => {
+      try {
+        await api.acknowledgeJob(jobId);
+      } catch {
+        // Still clear local state after confirmed download or dismiss; next poll stays accurate.
+      }
+      setActiveJob((prev) => (prev?.job_id === jobId ? null : prev));
+      void fetchActiveJob(true);
+    },
+    [fetchActiveJob]
   );
 
   const handleCancelRun = useCallback(
     async (runId: number) => {
       await api.cancelJob(runId);
-      await fetchJobs(true);
+      await fetchActiveJob(true);
     },
-    [fetchJobs]
+    [fetchActiveJob]
   );
-
-  const handleSelectRun = useCallback(
-    (runId: number) => {
-      setSelectedRunId(runId);
-      void fetchResults(runId);
-    },
-    [fetchResults]
-  );
-
-  const handleViewResults = useCallback(
-    (runId: number) => {
-      setSelectedRunId(runId);
-      navigate("results");
-      void fetchResults(runId);
-    },
-    [navigate, fetchResults]
-  );
-
-  const refreshJobs = useCallback(async () => {
-    await fetchJobs();
-  }, [fetchJobs]);
-
-  const refreshResultsPage = useCallback(async () => {
-    await Promise.all([fetchJobs(true), fetchResults(selectedRunId)]);
-  }, [fetchJobs, fetchResults, selectedRunId]);
 
   const apiStatus: ApiStatus = !configChecked
     ? "checking"
@@ -269,37 +209,19 @@ export default function App() {
             <LiveScraperPage
               apiStatus={apiStatus}
               config={config}
-              jobs={jobs}
-              jobsLoading={jobsLoading}
-              jobsError={jobsError}
-              focusedJobId={focusedJobId}
-              onFocusJob={(jobId) => setFocusedJobId(jobId)}
-              onRefreshJobs={refreshJobs}
+              locked={locked}
+              lockMessage={lockMessage}
+              activeJob={activeJob}
+              jobLoading={jobLoading}
+              jobError={jobError}
+              onRefreshJob={() => fetchActiveJob()}
+              onJobStarted={handleJobStarted}
+              onJobAcknowledged={handleJobAcknowledged}
               onCancelRun={handleCancelRun}
-              onJobDispatched={handleJobDispatched}
-              onViewResults={handleViewResults}
-            />
-          ) : activePage === "results" ? (
-            <ScrapedResultsPage
-              jobs={jobs}
-              stats={stats}
-              jobsLoading={jobsLoading}
-              jobsError={jobsError}
-              results={results}
-              availableRuns={availableRuns}
-              selectedRunId={selectedRunId}
-              resultsLoading={resultsLoading}
-              resultsError={resultsError}
-              onRefresh={refreshResultsPage}
-              onRetryResults={() => void fetchResults(selectedRunId)}
-              onSelectRun={handleSelectRun}
-              onOpenScraper={() => navigate("scraper")}
+              onConflictDetected={handleConflictDetected}
             />
           ) : (
-            <AboutUsPage
-              onOpenScraper={() => navigate("scraper")}
-              onOpenResults={() => navigate("results")}
-            />
+            <AboutUsPage onOpenScraper={() => navigate("scraper")} />
           )}
         </main>
       </div>

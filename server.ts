@@ -4,10 +4,8 @@ import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  GitHubActionsService,
+  SingleJobCoordinator,
   assertValidRunId,
-  buildCsvBuffer,
-  buildXlsxBuffer,
   getGitHubConfigStatus,
   validateScrapeInputs,
 } from "./server/github.js";
@@ -21,7 +19,7 @@ const PORT = Number.parseInt(process.env.PORT || "3000", 10);
 const HOST = "0.0.0.0";
 
 const app = express();
-const github = new GitHubActionsService();
+const coordinator = new SingleJobCoordinator(rootDir);
 
 app.use(express.json({ limit: "64kb" }));
 
@@ -29,6 +27,7 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
     return;
@@ -44,37 +43,53 @@ app.get("/api/config", (_req, res) => {
   res.json(getGitHubConfigStatus(rootDir));
 });
 
-app.get("/api/jobs", async (_req, res) => {
-  const status = getGitHubConfigStatus(rootDir);
-  if (!status.configured) {
-    res.json({
-      configured: false,
-      missing_env_vars: status.missing_env_vars,
-      jobs: [],
-      stats: {
-        total_jobs: 0,
-        completed_jobs: 0,
-        running_jobs: 0,
-        queued_jobs: 0,
-        failed_jobs: 0,
-        total_businesses_collected: 0,
-      },
-    });
-    return;
-  }
-
+app.get("/api/active-job", async (_req, res) => {
   try {
-    const data = await github.listJobs();
+    const status = await coordinator.getActiveJobStatus(rootDir);
+    res.json(status);
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 502).json({
+      error: e.message || "Failed to check active scraping job status.",
+    });
+  }
+});
+
+app.post("/api/active-job/acknowledge", async (req, res) => {
+  try {
+    const body = (req.body || {}) as { job_id?: unknown };
+    const jobId =
+      typeof body.job_id === "string" && body.job_id.trim()
+        ? body.job_id.trim().slice(0, 80)
+        : undefined;
+    const cleared = await coordinator.acknowledgeFinishedJob(jobId);
+    if (!cleared) {
+      res.status(409).json({
+        error: "Cannot clear a scraping job that is still in progress.",
+      });
+      return;
+    }
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: "Failed to reset completed job state." });
+  }
+});
+
+// Kept for backward compatibility with callers checking job state.
+app.get("/api/jobs", async (_req, res) => {
+  try {
+    const status = await coordinator.getActiveJobStatus(rootDir);
     res.json({
-      configured: true,
-      missing_env_vars: [],
-      jobs: data.jobs,
-      stats: data.stats,
+      configured: status.configured,
+      missing_env_vars: status.missing_env_vars,
+      locked: status.locked,
+      lock_message: status.lock_message,
+      active_job: status.job,
     });
   } catch (err) {
     const e = err as Error & { statusCode?: number };
     res.status(e.statusCode || 502).json({
-      error: e.message || "Failed to fetch GitHub Actions workflow runs.",
+      error: e.message || "Failed to check scraping job status.",
     });
   }
 });
@@ -89,12 +104,18 @@ app.post("/api/jobs", async (req, res) => {
       body.categories,
       body.cities
     );
-    const job = await github.dispatchWorkflow(categories, cities);
+    const job = await coordinator.startJob(categories, cities);
     res.status(202).json({ job });
   } catch (err) {
-    const e = err as Error & { statusCode?: number };
+    const e = err as Error & {
+      statusCode?: number;
+      code?: string;
+      job?: unknown;
+    };
     res.status(e.statusCode || 500).json({
       error: e.message || "Failed to trigger GitHub Actions workflow.",
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.job !== undefined ? { job: e.job } : {}),
     });
   }
 });
@@ -102,7 +123,7 @@ app.post("/api/jobs", async (req, res) => {
 app.post("/api/jobs/:runId/cancel", async (req, res) => {
   try {
     const runId = assertValidRunId(req.params.runId);
-    await github.cancelRun(runId);
+    await coordinator.cancelRun(runId);
     res.json({ ok: true, run_id: runId });
   } catch (err) {
     const e = err as Error & { statusCode?: number };
@@ -112,131 +133,29 @@ app.post("/api/jobs/:runId/cancel", async (req, res) => {
   }
 });
 
-app.get("/api/jobs/:runId/results", async (req, res) => {
-  try {
-    const runId = assertValidRunId(req.params.runId);
-    const forceRefresh = req.query.refresh === "1";
-    const artifact = await github.getArtifactData(runId, forceRefresh);
-    res.json(artifact);
-  } catch (err) {
-    const e = err as Error & { statusCode?: number };
-    res.status(e.statusCode || 502).json({
-      error: e.message || "Failed to retrieve workflow output artifact.",
-    });
-  }
-});
-
 app.get("/api/jobs/:runId/download", async (req, res) => {
   try {
     const runId = assertValidRunId(req.params.runId);
-    const format = String(req.query.format || "json").toLowerCase();
-    const artifact = await github.getArtifactData(runId);
-    const baseName = `leadforge-run-${runId}`;
-
-    if (format === "csv") {
-      const csv = buildCsvBuffer(artifact.leads);
-      res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="${baseName}.csv"`
-      );
-      res.send(csv);
-      return;
-    }
-
-    if (format === "xlsx") {
-      const xlsx = await buildXlsxBuffer(artifact.leads, `Run ${runId}`);
-      res.setHeader(
-        "Content-Type",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-      );
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="${baseName}.xlsx"`
-      );
-      res.send(xlsx);
-      return;
-    }
-
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${baseName}.json"`
-    );
-    res.send(JSON.stringify(artifact.leads, null, 2));
-  } catch (err) {
-    const e = err as Error & { statusCode?: number };
-    res.status(e.statusCode || 502).json({
-      error: e.message || "Failed to prepare export file.",
-    });
-  }
-});
-
-app.get("/api/results", async (req, res) => {
-  const status = getGitHubConfigStatus(rootDir);
-  if (!status.configured) {
-    res.json({
-      configured: false,
-      run_id: null,
-      artifact_name: null,
-      source_file: null,
-      categories: [],
-      cities: [],
-      leads: [],
-      available_runs: [],
-    });
-    return;
-  }
-
-  try {
-    const { jobs } = await github.listJobs();
-    const completedRuns = jobs.filter(
-      (j) => j.status === "Completed" && j.has_artifacts && j.run_id !== null
-    );
-
-    const requestedRunId =
-      typeof req.query.runId === "string" && req.query.runId.trim()
-        ? assertValidRunId(req.query.runId.trim())
-        : null;
-
-    const targetRunId = requestedRunId ?? completedRuns[0]?.run_id ?? null;
-
-    if (!targetRunId) {
-      res.json({
-        configured: true,
-        run_id: null,
-        artifact_name: null,
-        source_file: null,
-        categories: [],
-        cities: [],
-        leads: [],
-        available_runs: completedRuns.map((j) => ({
-          run_id: j.run_id,
-          job_id: j.job_id,
-          run_number: j.run_number,
-          completed_at: j.completed_at,
-          artifact_name: j.artifact_name,
-        })),
+    const format = String(req.query.format || "csv").toLowerCase();
+    if (format !== "csv") {
+      res.status(400).json({
+        error: "Only CSV downloads are supported.",
       });
       return;
     }
 
-    const artifact = await github.getArtifactData(targetRunId);
-    res.json({
-      configured: true,
-      ...artifact,
-      available_runs: completedRuns.map((j) => ({
-        run_id: j.run_id,
-        job_id: j.job_id,
-        run_number: j.run_number,
-        completed_at: j.completed_at,
-        artifact_name: j.artifact_name,
-      })),
-    });
+    const artifact = await coordinator.getCsvArtifact(runId);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${artifact.filename}"`
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.send(artifact.csv_buffer);
   } catch (err) {
     const e = err as Error & { statusCode?: number };
     res.status(e.statusCode || 502).json({
-      error: e.message || "Failed to load workflow results.",
+      error: e.message || "Failed to retrieve CSV artifact.",
     });
   }
 });
@@ -261,7 +180,10 @@ app.use(
       res.status(413).json({ error: "Request body is too large." });
       return;
     }
-    if (e.type === "entity.parse.failed" || (err instanceof SyntaxError && e.status === 400)) {
+    if (
+      e.type === "entity.parse.failed" ||
+      (err instanceof SyntaxError && e.status === 400)
+    ) {
       res.status(400).json({ error: "Request body must be valid JSON." });
       return;
     }
@@ -273,15 +195,14 @@ async function startServer() {
   const httpServer = createHttpServer(app);
   const clientDist = path.join(rootDir, "dist", "client");
   const isProduction =
-    process.env.NODE_ENV === "production" || (isDist && fs.existsSync(clientDist));
+    process.env.NODE_ENV === "production" ||
+    (isDist && fs.existsSync(clientDist));
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        // Serve the HMR WebSocket on this HTTP server so the browser connects
-        // through the same origin instead of Vite's standalone 24678 port.
         ws: { server: httpServer },
       },
       appType: "spa",

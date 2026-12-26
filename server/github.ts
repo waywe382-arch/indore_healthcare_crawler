@@ -3,21 +3,35 @@ import fs from "node:fs";
 import path from "node:path";
 import JSZip from "jszip";
 import { parse as parseCsv } from "csv-parse/sync";
-import { buildXlsxWorkbook } from "./xlsx.js";
 import type {
-  DashboardStats,
+  ActiveJobResponse,
+  ActiveJobState,
+  ActiveJobStatusKey,
+  ActiveJobStatusLabel,
+  ExtractedCsvArtifact,
   GitHubConfigStatus,
-  JobRecord,
-  JobStatus,
-  NormalizedLead,
-  ParsedArtifactData,
-  TrackedDispatch,
+  PersistedLockRecord,
 } from "./types.js";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const REQUEST_TIMEOUT_MS = 25_000;
-const MAX_CACHED_ARTIFACTS = 15;
-const DEFAULT_PINCODE_COUNT = 33;
+const MAX_RESULTS_PER_COMBINATION = 5;
+const PREPARING_STALE_MS = 60_000;
+const UNMATCHED_QUEUE_STALE_MS = 180_000;
+const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
+const MAX_CACHED_ARTIFACTS = 5;
+
+export const LOCK_CONFLICT_MESSAGE =
+  "A scraping task is currently in progress. Please wait until it finishes.";
+
+export const STATUS_LABELS: Record<ActiveJobStatusKey, ActiveJobStatusLabel> = {
+  preparing: "Preparing your search",
+  queued: "Queued",
+  running: "Scraping in progress",
+  processing: "Processing results",
+  completed: "Completed",
+  failed: "Failed",
+};
 
 interface GitHubEnvConfig {
   token: string;
@@ -37,8 +51,6 @@ interface GitHubWorkflowRun {
   created_at: string;
   run_started_at?: string;
   updated_at: string;
-  display_title?: string;
-  name?: string;
 }
 
 interface GitHubArtifact {
@@ -53,6 +65,14 @@ const SAFE_OWNER_OR_REPO = /^[A-Za-z0-9._-]+$/;
 const SAFE_WORKFLOW_FILE = /^[A-Za-z0-9._-]+\.(?:yml|yaml)$/;
 const SAFE_BRANCH = /^[A-Za-z0-9._/-]+$/;
 const SAFE_RUN_ID = /^\d+$/;
+
+const ACTIVE_GITHUB_STATUSES = new Set([
+  "queued",
+  "waiting",
+  "requested",
+  "pending",
+  "in_progress",
+]);
 
 function readGitHubEnv(): GitHubEnvConfig {
   return {
@@ -85,7 +105,7 @@ export function getGitHubConfigStatus(rootDir: string): GitHubConfigStatus {
     workflow_file: cfg.workflowFile,
     branch: cfg.branch,
     has_token: Boolean(cfg.token),
-    default_pincode_count: DEFAULT_PINCODE_COUNT,
+    max_results_per_combination: MAX_RESULTS_PER_COMBINATION,
     repo_files: {
       scraper_exists: fs.existsSync(
         path.join(rootDir, "crawler_indore_healthcare.py")
@@ -121,38 +141,17 @@ function assertConfigured(): GitHubEnvConfig {
 
 export function assertValidRunId(runIdRaw: string): number {
   if (!SAFE_RUN_ID.test(runIdRaw)) {
-    const err = new Error("Invalid workflow run ID.") as Error & {
-      statusCode?: number;
-    };
-    err.statusCode = 400;
-    throw err;
+    throw Object.assign(new Error("Invalid workflow run ID."), {
+      statusCode: 400,
+    });
   }
   const num = Number.parseInt(runIdRaw, 10);
   if (!Number.isSafeInteger(num) || num <= 0) {
-    const err = new Error("Invalid workflow run ID.") as Error & {
-      statusCode?: number;
-    };
-    err.statusCode = 400;
-    throw err;
+    throw Object.assign(new Error("Invalid workflow run ID."), {
+      statusCode: 400,
+    });
   }
   return num;
-}
-
-function mapGitHubStatus(
-  status: string,
-  conclusion: string | null
-): JobStatus {
-  const s = (status || "").toLowerCase();
-  if (s === "queued" || s === "waiting" || s === "requested" || s === "pending") {
-    return "Queued";
-  }
-  if (s === "in_progress") {
-    return "Running";
-  }
-  if (s === "completed") {
-    return conclusion === "success" ? "Completed" : "Failed";
-  }
-  return "Queued";
 }
 
 function sanitizeInputValue(raw: string): string {
@@ -177,10 +176,9 @@ export function validateScrapeInputs(
     )
   );
   if (categories.length === 0) {
-    throw Object.assign(
-      new Error("Enter at least one business category."),
-      { statusCode: 400 }
-    );
+    throw Object.assign(new Error("Enter at least one business category."), {
+      statusCode: 400,
+    });
   }
   if (categories.length > 20) {
     throw Object.assign(
@@ -217,6 +215,84 @@ export function validateScrapeInputs(
   return { categories, cities };
 }
 
+function isAllowedRedirectHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "github.com" ||
+    lower === "api.github.com" ||
+    lower.endsWith(".github.com") ||
+    lower.endsWith(".githubusercontent.com") ||
+    lower.endsWith(".blob.core.windows.net")
+  );
+}
+
+function buildCsvFilename(isoDate?: string | null): string {
+  const dateObj = isoDate ? new Date(isoDate) : new Date();
+  const validDate = Number.isNaN(dateObj.getTime()) ? new Date() : dateObj;
+  const datePart = validDate.toISOString().slice(0, 10);
+  return `leadforge-results-${datePart}.csv`;
+}
+
+function isActiveStatus(status: ActiveJobStatusKey): boolean {
+  return (
+    status === "preparing" ||
+    status === "queued" ||
+    status === "running" ||
+    status === "processing"
+  );
+}
+
+function defaultStatusMessage(
+  status: ActiveJobStatusKey,
+  errorMessage?: string | null
+): string {
+  switch (status) {
+    case "preparing":
+      return "Submitting your search to the automated crawler workflow.";
+    case "queued":
+      return "Your search is queued and waiting for a GitHub Actions runner.";
+    case "running":
+      return "The Python crawler is collecting publicly listed businesses for your selected categories and cities.";
+    case "processing":
+      return "The crawler finished and your CSV results are being prepared for download.";
+    case "completed":
+      return "Your CSV file is ready to download.";
+    case "failed":
+      return errorMessage || "The scraping workflow did not complete successfully.";
+  }
+}
+
+function toPublicJobState(record: PersistedLockRecord): ActiveJobState {
+  return {
+    job_id: record.job_id,
+    run_id: record.run_id,
+    run_number: record.run_number,
+    status_key: record.status_key,
+    status_label: STATUS_LABELS[record.status_key],
+    status_message: defaultStatusMessage(record.status_key, record.error_message),
+    categories: record.categories,
+    cities: record.cities,
+    started_at: record.started_at,
+    completed_at: record.completed_at,
+    github_run_url: record.github_run_url,
+    results_count: record.results_count,
+    csv_ready: record.csv_ready,
+    csv_filename: record.csv_filename,
+    error_message: record.error_message,
+    can_cancel:
+      (record.status_key === "queued" || record.status_key === "running") &&
+      record.run_id !== null,
+  };
+}
+
+function workflowUrl(cfg: GitHubEnvConfig): string {
+  return `https://github.com/${encodeURIComponent(
+    cfg.owner
+  )}/${encodeURIComponent(cfg.repo)}/actions/workflows/${encodeURIComponent(
+    cfg.workflowFile
+  )}`;
+}
+
 async function githubFetch(
   cfg: GitHubEnvConfig,
   apiPath: string,
@@ -230,7 +306,7 @@ async function githubFetch(
     headers.set("Authorization", `Bearer ${cfg.token}`);
     headers.set("Accept", "application/vnd.github+json");
     headers.set("X-GitHub-Api-Version", "2022-11-28");
-    headers.set("User-Agent", "LeadForge-Dashboard");
+    headers.set("User-Agent", "LeadForge-SingleJob-App");
 
     return await fetch(`${GITHUB_API_BASE}${apiPath}`, {
       ...init,
@@ -260,92 +336,235 @@ async function readGitHubErrorMessage(res: Response): Promise<string> {
   return `GitHub API returned HTTP ${res.status} ${res.statusText}`;
 }
 
-export class GitHubActionsService {
-  private dispatches: TrackedDispatch[] = [];
-  private artifactCache = new Map<number, ParsedArtifactData>();
-  private inflightArtifacts = new Map<number, Promise<ParsedArtifactData>>();
-  private leadCountFailures = new Set<number>();
+class AsyncMutex {
+  private queue: Promise<void> = Promise.resolve();
 
-  private setCache(runId: number, data: ParsedArtifactData): void {
+  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this.queue;
+    this.queue = next;
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
+const CSV_EXPORT_COLUMNS: Array<{ key: string; header: string }> = [
+  { key: "s_no", header: "S.No" },
+  { key: "business_name", header: "Business Name" },
+  { key: "category", header: "Category" },
+  { key: "city", header: "City" },
+  { key: "pincode", header: "PIN Code" },
+  { key: "phone_number", header: "Phone Number" },
+  { key: "email", header: "Email" },
+  { key: "website", header: "Website" },
+  { key: "address", header: "Address" },
+  { key: "rating", header: "Rating" },
+  { key: "reviews_count", header: "Reviews" },
+  { key: "source", header: "Source" },
+  { key: "place_url", header: "Google Maps URL" },
+  { key: "crawled_at", header: "Crawled At" },
+];
+
+function escapeCsvCell(value: unknown): string {
+  let str = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsvBufferFromRows(rows: Record<string, unknown>[]): Buffer {
+  const header = CSV_EXPORT_COLUMNS.map((c) => escapeCsvCell(c.header)).join(",");
+  const body = rows.map((row, idx) => {
+    const mapped: Record<string, unknown> = {
+      s_no: row.s_no ?? idx + 1,
+      business_name: row.business_name ?? row.name ?? "",
+      category: row.primary_category || row.search_category || row.category || "",
+      city: row.city ?? row.area ?? "",
+      pincode: row.pincode ?? "",
+      phone_number: row.phone_number ?? row.phone ?? "",
+      email: row.email ?? row.email_address ?? "",
+      website: row.website ?? "",
+      address: row.address ?? "",
+      rating: row.rating ?? "",
+      reviews_count: row.reviews_count ?? "",
+      source: row.source ?? "",
+      place_url: row.place_url ?? "",
+      crawled_at: row.crawled_at ?? "",
+    };
+    return CSV_EXPORT_COLUMNS.map((c) => escapeCsvCell(mapped[c.key])).join(",");
+  });
+  return Buffer.from(`\uFEFF${[header, ...body].join("\r\n")}\r\n`, "utf-8");
+}
+
+function neutralizeExistingCsv(csvText: string): {
+  buffer: Buffer;
+  rowCount: number;
+} {
+  const clean = csvText.replace(/^\uFEFF/, "");
+  const rows = parseCsv(clean, {
+    columns: false,
+    skip_empty_lines: true,
+    relax_column_count: true,
+  }) as unknown[][];
+
+  const rowCount = Math.max(0, rows.length - 1);
+  const serialized = rows
+    .map((cells) => cells.map((cell) => escapeCsvCell(cell)).join(","))
+    .join("\r\n");
+  return {
+    buffer: Buffer.from(`\uFEFF${serialized}\r\n`, "utf-8"),
+    rowCount,
+  };
+}
+
+/**
+ * Single-job coordinator backed by:
+ * 1. An in-process async mutex to serialize concurrent dispatch requests.
+ * 2. An atomic persisted lock record on disk (temp-file + rename).
+ * 3. Live GitHub Actions workflow run inspection as the execution source of truth.
+ */
+export class SingleJobCoordinator {
+  private readonly lockFilePath: string;
+  private readonly mutex = new AsyncMutex();
+  private artifactCache = new Map<number, ExtractedCsvArtifact>();
+  private inflightArtifacts = new Map<number, Promise<ExtractedCsvArtifact>>();
+
+  constructor(rootDir: string) {
+    this.lockFilePath = path.resolve(rootDir, ".leadforge-active-job.json");
+  }
+
+  private readLock(): PersistedLockRecord | null {
+    try {
+      if (!fs.existsSync(this.lockFilePath)) return null;
+      const raw = fs.readFileSync(this.lockFilePath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<PersistedLockRecord>;
+      if (!parsed || typeof parsed.job_id !== "string" || !parsed.status_key) {
+        return null;
+      }
+      return {
+        job_id: parsed.job_id,
+        status_key: parsed.status_key,
+        categories: Array.isArray(parsed.categories)
+          ? parsed.categories.map(String)
+          : [],
+        cities: Array.isArray(parsed.cities) ? parsed.cities.map(String) : [],
+        started_at:
+          typeof parsed.started_at === "string"
+            ? parsed.started_at
+            : new Date().toISOString(),
+        updated_at:
+          typeof parsed.updated_at === "string"
+            ? parsed.updated_at
+            : new Date().toISOString(),
+        completed_at:
+          typeof parsed.completed_at === "string" ? parsed.completed_at : null,
+        run_id: typeof parsed.run_id === "number" ? parsed.run_id : null,
+        run_number:
+          typeof parsed.run_number === "number" ? parsed.run_number : null,
+        github_run_url:
+          typeof parsed.github_run_url === "string"
+            ? parsed.github_run_url
+            : null,
+        results_count:
+          typeof parsed.results_count === "number"
+            ? parsed.results_count
+            : null,
+        csv_ready: Boolean(parsed.csv_ready),
+        csv_filename:
+          typeof parsed.csv_filename === "string" ? parsed.csv_filename : null,
+        error_message:
+          typeof parsed.error_message === "string" ? parsed.error_message : null,
+        acknowledged: Boolean(parsed.acknowledged),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeLock(record: PersistedLockRecord): void {
+    const tmpPath = `${this.lockFilePath}.${process.pid}.${crypto
+      .randomBytes(4)
+      .toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, this.lockFilePath);
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+
+  private clearLock(): void {
+    try {
+      if (fs.existsSync(this.lockFilePath)) {
+        fs.unlinkSync(this.lockFilePath);
+      }
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
+  private setCache(runId: number, data: ExtractedCsvArtifact): void {
     if (this.artifactCache.has(runId)) {
       this.artifactCache.delete(runId);
     }
     this.artifactCache.set(runId, data);
     if (this.artifactCache.size > MAX_CACHED_ARTIFACTS) {
-      const oldestKey = this.artifactCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.artifactCache.delete(oldestKey);
-      }
+      const oldest = this.artifactCache.keys().next().value;
+      if (oldest !== undefined) this.artifactCache.delete(oldest);
     }
   }
 
-  async dispatchWorkflow(
-    categories: string[],
-    cities: string[]
-  ): Promise<JobRecord> {
-    const cfg = assertConfigured();
-    const jobId = `LF-${Date.now().toString(36).toUpperCase()}-${crypto
-      .randomBytes(2)
-      .toString("hex")
-      .toUpperCase()}`;
-
+  private async listRecentRuns(cfg: GitHubEnvConfig): Promise<GitHubWorkflowRun[]> {
     const apiPath = `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
       cfg.repo
-    )}/actions/workflows/${encodeURIComponent(cfg.workflowFile)}/dispatches`;
-
-    const res = await githubFetch(cfg, apiPath, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ref: cfg.branch,
-        inputs: {
-          categories: categories.join(", "),
-          cities: cities.join(", "),
-          job_id: jobId,
-        },
-      }),
-    });
-
+    )}/actions/workflows/${encodeURIComponent(cfg.workflowFile)}/runs?per_page=15`;
+    const res = await githubFetch(cfg, apiPath);
     if (!res.ok) {
-      const message = await readGitHubErrorMessage(res);
-      const statusCode = res.status === 401 || res.status === 403 ? 401 : 502;
-      throw Object.assign(new Error(message), { statusCode });
+      throw Object.assign(new Error(await readGitHubErrorMessage(res)), {
+        statusCode: res.status === 401 || res.status === 403 ? 401 : 502,
+      });
     }
-
-    const tracked: TrackedDispatch = {
-      job_id: jobId,
-      categories,
-      cities,
-      created_at: new Date().toISOString(),
+    const payload = (await res.json()) as {
+      workflow_runs?: GitHubWorkflowRun[];
     };
-    this.dispatches.unshift(tracked);
-    if (this.dispatches.length > 50) {
-      this.dispatches.length = 50;
+    return Array.isArray(payload.workflow_runs) ? payload.workflow_runs : [];
+  }
+
+  private async getRunById(
+    cfg: GitHubEnvConfig,
+    runId: number
+  ): Promise<GitHubWorkflowRun | null> {
+    const res = await githubFetch(
+      cfg,
+      `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
+        cfg.repo
+      )}/actions/runs/${runId}`
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw Object.assign(new Error(await readGitHubErrorMessage(res)), {
+        statusCode: res.status === 401 || res.status === 403 ? 401 : 502,
+      });
     }
-
-    return {
-      job_id: jobId,
-      run_id: null,
-      run_number: null,
-      status: "Queued",
-      raw_status: "queued",
-      raw_conclusion: null,
-      categories,
-      cities,
-      event: "workflow_dispatch",
-      started_at: tracked.created_at,
-      completed_at: null,
-      github_run_url: `https://github.com/${encodeURIComponent(
-        cfg.owner
-      )}/${encodeURIComponent(cfg.repo)}/actions/workflows/${encodeURIComponent(
-        cfg.workflowFile
-      )}`,
-      has_artifacts: false,
-      artifact_name: null,
-      artifact_expired: false,
-      leads_count: null,
-      error_message: null,
-    };
+    return (await res.json()) as GitHubWorkflowRun;
   }
 
   private async listArtifactsForRun(
@@ -363,150 +582,294 @@ export class GitHubActionsService {
     return Array.isArray(data.artifacts) ? data.artifacts : [];
   }
 
-  async listJobs(): Promise<{ jobs: JobRecord[]; stats: DashboardStats }> {
-    const cfg = assertConfigured();
-    const apiPath = `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(
-      cfg.repo
-    )}/actions/workflows/${encodeURIComponent(cfg.workflowFile)}/runs?per_page=25`;
+  private mapActiveRunStatus(rawStatus: string): ActiveJobStatusKey {
+    const s = (rawStatus || "").toLowerCase();
+    if (s === "in_progress") return "running";
+    return "queued";
+  }
 
-    const res = await githubFetch(cfg, apiPath);
-    if (!res.ok) {
-      const message = await readGitHubErrorMessage(res);
-      throw Object.assign(new Error(message), {
-        statusCode: res.status === 401 || res.status === 403 ? 401 : 502,
-      });
+  private matchRunToLock(
+    lock: PersistedLockRecord,
+    runs: GitHubWorkflowRun[]
+  ): GitHubWorkflowRun | null {
+    if (lock.run_id !== null) {
+      const exact = runs.find((r) => r.id === lock.run_id);
+      if (exact) return exact;
     }
 
-    const payload = (await res.json()) as {
-      workflow_runs?: GitHubWorkflowRun[];
-    };
-    const runs = Array.isArray(payload.workflow_runs)
-      ? payload.workflow_runs
-      : [];
+    const lockStartMs = Date.parse(lock.started_at);
+    if (!Number.isFinite(lockStartMs)) return null;
 
-    const usedDispatchIds = new Set<string>();
-    const artifactChecks = await Promise.all(
-      runs.map(async (run) => {
-        if (run.status !== "completed") return [] as GitHubArtifact[];
-        return this.listArtifactsForRun(cfg, run.id);
+    const candidates = runs
+      .filter((r) => {
+        if (r.event !== "workflow_dispatch") return false;
+        const createdMs = Date.parse(r.created_at);
+        return (
+          Number.isFinite(createdMs) &&
+          createdMs >= lockStartMs - 15_000 &&
+          createdMs <= lockStartMs + UNMATCHED_QUEUE_STALE_MS
+        );
       })
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+
+    return candidates[0] ?? null;
+  }
+
+  private async reconcileLocked(cfg: GitHubEnvConfig): Promise<{
+    locked: boolean;
+    record: PersistedLockRecord | null;
+  }> {
+    const runs = await this.listRecentRuns(cfg);
+    let record = this.readLock();
+
+    const activeRun = runs.find((r) =>
+      ACTIVE_GITHUB_STATUSES.has((r.status || "").toLowerCase())
     );
 
-    const jobs: JobRecord[] = runs.map((run, idx) => {
-      const cached = this.artifactCache.get(run.id);
-      const artifacts = artifactChecks[idx];
-      const primaryArtifact =
-        artifacts.find((a) => !a.expired) || artifacts[0] || null;
+    if (record && isActiveStatus(record.status_key)) {
+      const matched =
+        this.matchRunToLock(record, runs) ??
+        (record.run_id !== null ? await this.getRunById(cfg, record.run_id) : null);
 
-      // Match against tracked dispatches by cached job_id or closest dispatch time.
-      let matchedDispatch: TrackedDispatch | undefined;
-      if (cached?.job_id) {
-        matchedDispatch = this.dispatches.find(
-          (d) => d.job_id === cached.job_id
-        );
-      }
-      if (!matchedDispatch) {
-        matchedDispatch = this.dispatches.find((d) => d.matched_run_id === run.id);
-      }
-      if (!matchedDispatch && run.event === "workflow_dispatch") {
-        const runCreatedMs = Date.parse(run.created_at);
-        matchedDispatch = this.dispatches.find((d) => {
-          if (d.matched_run_id || usedDispatchIds.has(d.job_id)) return false;
-          const dispatchMs = Date.parse(d.created_at);
-          return (
-            Number.isFinite(runCreatedMs) &&
-            Number.isFinite(dispatchMs) &&
-            runCreatedMs >= dispatchMs - 10_000 &&
-            runCreatedMs <= dispatchMs + 180_000
-          );
-        });
-        if (matchedDispatch) {
-          matchedDispatch.matched_run_id = run.id;
+      if (matched) {
+        const rawStatus = (matched.status || "").toLowerCase();
+        record.run_id = matched.id;
+        record.run_number = matched.run_number;
+        record.github_run_url = matched.html_url;
+        record.updated_at = new Date().toISOString();
+
+        if (ACTIVE_GITHUB_STATUSES.has(rawStatus)) {
+          record.status_key = this.mapActiveRunStatus(rawStatus);
+          this.writeLock(record);
+          return { locked: true, record };
+        }
+
+        if (rawStatus === "completed") {
+          record.completed_at = matched.updated_at;
+          if (matched.conclusion === "success") {
+            record.status_key = "processing";
+            this.writeLock(record);
+
+            try {
+              const artifact = await this.getCsvArtifact(matched.id);
+              record.status_key = "completed";
+              record.csv_ready = true;
+              record.results_count = artifact.results_count;
+              record.csv_filename = artifact.filename;
+              record.error_message = null;
+              if (record.categories.length === 0 && artifact.categories.length > 0) {
+                record.categories = artifact.categories;
+              }
+              if (record.cities.length === 0 && artifact.cities.length > 0) {
+                record.cities = artifact.cities;
+              }
+              if (artifact.job_id) record.job_id = artifact.job_id;
+              this.writeLock(record);
+              return { locked: false, record };
+            } catch (err) {
+              const message =
+                err instanceof Error
+                  ? err.message
+                  : "The run finished without a downloadable CSV artifact.";
+              record.status_key = "failed";
+              record.csv_ready = false;
+              record.csv_filename = null;
+              record.error_message = message;
+              this.writeLock(record);
+              return { locked: false, record };
+            }
+          } else {
+            const reason =
+              matched.conclusion === "cancelled"
+                ? "The scraping workflow was cancelled before finishing."
+                : matched.conclusion === "timed_out"
+                  ? "The scraping workflow timed out before finishing."
+                  : `The scraping workflow failed (${matched.conclusion || "unknown conclusion"}).`;
+            record.status_key = "failed";
+            record.csv_ready = false;
+            record.csv_filename = null;
+            record.error_message = reason;
+            this.writeLock(record);
+            return { locked: false, record };
+          }
         }
       }
-      if (matchedDispatch) {
-        usedDispatchIds.add(matchedDispatch.job_id);
-      }
 
-      const status = mapGitHubStatus(run.status, run.conclusion);
-      const errorMessage =
-        status === "Failed"
-          ? `Workflow finished with conclusion: ${run.conclusion || "unknown"}`
-          : null;
-
-      return {
-        job_id: matchedDispatch?.job_id || cached?.job_id || `GH-${run.run_number}`,
-        run_id: run.id,
-        run_number: run.run_number,
-        status,
-        raw_status: run.status,
-        raw_conclusion: run.conclusion,
-        categories:
-          cached?.categories && cached.categories.length > 0
-            ? cached.categories
-            : matchedDispatch?.categories || [],
-        cities:
-          cached?.cities && cached.cities.length > 0
-            ? cached.cities
-            : matchedDispatch?.cities || [],
-        event: run.event,
-        started_at: run.run_started_at || run.created_at,
-        completed_at: run.status === "completed" ? run.updated_at : null,
-        github_run_url: run.html_url,
-        has_artifacts: Boolean(primaryArtifact && !primaryArtifact.expired),
-        artifact_name: primaryArtifact ? primaryArtifact.name : null,
-        artifact_expired: Boolean(primaryArtifact?.expired),
-        leads_count: cached ? cached.leads.length : null,
-        error_message: errorMessage,
-      };
-    });
-
-    // Include newly dispatched jobs not yet visible in GitHub's runs list.
-    for (const dispatch of this.dispatches) {
-      if (usedDispatchIds.has(dispatch.job_id)) continue;
-      const ageMs = Date.now() - Date.parse(dispatch.created_at);
-      if (ageMs < 180_000) {
-        jobs.unshift({
-          job_id: dispatch.job_id,
-          run_id: null,
-          run_number: null,
-          status: "Queued",
-          raw_status: "queued",
-          raw_conclusion: null,
-          categories: dispatch.categories,
-          cities: dispatch.cities,
-          event: "workflow_dispatch",
-          started_at: dispatch.created_at,
-          completed_at: null,
-          github_run_url: `https://github.com/${encodeURIComponent(
-            cfg.owner
-          )}/${encodeURIComponent(
-            cfg.repo
-          )}/actions/workflows/${encodeURIComponent(cfg.workflowFile)}`,
-          has_artifacts: false,
-          artifact_name: null,
-          artifact_expired: false,
-          leads_count: null,
-          error_message: null,
-        });
+      // No matching GitHub run found yet — check if stale.
+      if (!activeRun) {
+        const ageMs = Date.now() - Date.parse(record.started_at);
+        const staleLimit =
+          record.status_key === "preparing"
+            ? PREPARING_STALE_MS
+            : UNMATCHED_QUEUE_STALE_MS;
+        if (!Number.isFinite(ageMs) || ageMs > staleLimit) {
+          record.status_key = "failed";
+          record.completed_at = new Date().toISOString();
+          record.csv_ready = false;
+          record.error_message =
+            "The previous scraping request did not start on GitHub Actions. The lock has been released so you can try again.";
+          this.writeLock(record);
+          return { locked: false, record };
+        }
+        return { locked: true, record };
       }
     }
 
-    await this.hydrateLeadCounts(jobs);
+    // If GitHub Actions has an active run started outside this session or after restart,
+    // honor it as the global lock.
+    if (activeRun) {
+      const synced: PersistedLockRecord = {
+        job_id:
+          record && record.run_id === activeRun.id
+            ? record.job_id
+            : `GH-${activeRun.run_number}`,
+        status_key: this.mapActiveRunStatus(activeRun.status),
+        categories:
+          record && record.run_id === activeRun.id ? record.categories : [],
+        cities: record && record.run_id === activeRun.id ? record.cities : [],
+        started_at: activeRun.run_started_at || activeRun.created_at,
+        updated_at: new Date().toISOString(),
+        completed_at: null,
+        run_id: activeRun.id,
+        run_number: activeRun.run_number,
+        github_run_url: activeRun.html_url,
+        results_count: null,
+        csv_ready: false,
+        csv_filename: null,
+        error_message: null,
+        acknowledged: false,
+      };
+      this.writeLock(synced);
+      return { locked: true, record: synced };
+    }
 
-    const stats: DashboardStats = {
-      total_jobs: jobs.length,
-      completed_jobs: jobs.filter((j) => j.status === "Completed").length,
-      running_jobs: jobs.filter((j) => j.status === "Running").length,
-      queued_jobs: jobs.filter((j) => j.status === "Queued").length,
-      failed_jobs: jobs.filter((j) => j.status === "Failed").length,
-      total_businesses_collected: jobs.reduce(
-        (sum, j) => sum + (j.leads_count || 0),
-        0
-      ),
+    if (record && !record.acknowledged && !isActiveStatus(record.status_key)) {
+      return { locked: false, record };
+    }
+
+    if (record && record.acknowledged) {
+      this.clearLock();
+    }
+
+    return { locked: false, record: null };
+  }
+
+  async getActiveJobStatus(rootDir: string): Promise<ActiveJobResponse> {
+    const cfgStatus = getGitHubConfigStatus(rootDir);
+    if (!cfgStatus.configured) {
+      return {
+        configured: false,
+        missing_env_vars: cfgStatus.missing_env_vars,
+        locked: false,
+        lock_message: null,
+        job: null,
+      };
+    }
+
+    const cfg = assertConfigured();
+    const { locked, record } = await this.mutex.runExclusive(() =>
+      this.reconcileLocked(cfg)
+    );
+
+    return {
+      configured: true,
+      missing_env_vars: [],
+      locked,
+      lock_message: locked ? LOCK_CONFLICT_MESSAGE : null,
+      job: record ? toPublicJobState(record) : null,
     };
+  }
 
-    return { jobs, stats };
+  async startJob(
+    categories: string[],
+    cities: string[]
+  ): Promise<ActiveJobState> {
+    const cfg = assertConfigured();
+
+    return this.mutex.runExclusive(async () => {
+      const { locked, record: current } = await this.reconcileLocked(cfg);
+      if (locked) {
+        const err = new Error(LOCK_CONFLICT_MESSAGE) as Error & {
+          statusCode?: number;
+          code?: string;
+          job?: ActiveJobState | null;
+        };
+        err.statusCode = 409;
+        err.code = "JOB_IN_PROGRESS";
+        err.job = current ? toPublicJobState(current) : null;
+        throw err;
+      }
+
+      const now = new Date().toISOString();
+      const jobId = `LF-${Date.now().toString(36).toUpperCase()}-${crypto
+        .randomBytes(2)
+        .toString("hex")
+        .toUpperCase()}`;
+
+      const preparing: PersistedLockRecord = {
+        job_id: jobId,
+        status_key: "preparing",
+        categories,
+        cities,
+        started_at: now,
+        updated_at: now,
+        completed_at: null,
+        run_id: null,
+        run_number: null,
+        github_run_url: workflowUrl(cfg),
+        results_count: null,
+        csv_ready: false,
+        csv_filename: null,
+        error_message: null,
+        acknowledged: false,
+      };
+
+      // Persist the lock before issuing the GitHub dispatch request.
+      this.writeLock(preparing);
+
+      try {
+        const apiPath = `/repos/${encodeURIComponent(
+          cfg.owner
+        )}/${encodeURIComponent(cfg.repo)}/actions/workflows/${encodeURIComponent(
+          cfg.workflowFile
+        )}/dispatches`;
+
+        const res = await githubFetch(cfg, apiPath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ref: cfg.branch,
+            inputs: {
+              categories: categories.join(", "),
+              cities: cities.join(", "),
+              job_id: jobId,
+            },
+          }),
+        });
+
+        if (!res.ok) {
+          this.clearLock();
+          const message = await readGitHubErrorMessage(res);
+          const statusCode = res.status === 401 || res.status === 403 ? 401 : 502;
+          throw Object.assign(new Error(message), { statusCode });
+        }
+
+        const queued: PersistedLockRecord = {
+          ...preparing,
+          status_key: "queued",
+          updated_at: new Date().toISOString(),
+        };
+        this.writeLock(queued);
+        return toPublicJobState(queued);
+      } catch (err) {
+        // Release the lock cleanly if dispatching failed before queueing.
+        const stored = this.readLock();
+        if (stored?.job_id === jobId && stored.status_key === "preparing") {
+          this.clearLock();
+        }
+        throw err;
+      }
+    });
   }
 
   async cancelRun(runId: number): Promise<void> {
@@ -525,46 +888,25 @@ export class GitHubActionsService {
     }
   }
 
-  private async hydrateLeadCounts(jobs: JobRecord[]): Promise<void> {
-    const pending = jobs.filter(
-      (job) =>
-        job.status === "Completed" &&
-        job.has_artifacts &&
-        job.run_id !== null &&
-        job.leads_count === null &&
-        !this.leadCountFailures.has(job.run_id)
-    );
-
-    for (let i = 0; i < pending.length; i += 4) {
-      const batch = pending.slice(i, i + 4);
-      await Promise.all(
-        batch.map(async (job) => {
-          const runId = job.run_id;
-          if (runId === null) return;
-          try {
-            const artifact = await this.getArtifactData(runId);
-            job.leads_count = artifact.leads.length;
-            if (artifact.job_id && job.job_id.startsWith("GH-")) {
-              job.job_id = artifact.job_id;
-            }
-            if (job.categories.length === 0 && artifact.categories.length > 0) {
-              job.categories = artifact.categories;
-            }
-            if (job.cities.length === 0 && artifact.cities.length > 0) {
-              job.cities = artifact.cities;
-            }
-          } catch {
-            this.leadCountFailures.add(runId);
-          }
-        })
-      );
-    }
+  async acknowledgeFinishedJob(jobId?: string): Promise<boolean> {
+    return this.mutex.runExclusive(async () => {
+      const record = this.readLock();
+      if (!record) return true;
+      if (isActiveStatus(record.status_key)) {
+        return false;
+      }
+      if (jobId && record.job_id !== jobId) {
+        return false;
+      }
+      this.clearLock();
+      return true;
+    });
   }
 
-  async getArtifactData(
+  async getCsvArtifact(
     runId: number,
     forceRefresh = false
-  ): Promise<ParsedArtifactData> {
+  ): Promise<ExtractedCsvArtifact> {
     if (!forceRefresh) {
       const cached = this.artifactCache.get(runId);
       if (cached) return cached;
@@ -572,16 +914,16 @@ export class GitHubActionsService {
       if (inflight) return inflight;
     }
 
-    const request = this.loadArtifactData(runId);
-    this.inflightArtifacts.set(runId, request);
+    const req = this.loadCsvArtifact(runId);
+    this.inflightArtifacts.set(runId, req);
     try {
-      return await request;
+      return await req;
     } finally {
       this.inflightArtifacts.delete(runId);
     }
   }
 
-  private async loadArtifactData(runId: number): Promise<ParsedArtifactData> {
+  private async loadCsvArtifact(runId: number): Promise<ExtractedCsvArtifact> {
     const cfg = assertConfigured();
     const artifacts = await this.listArtifactsForRun(cfg, runId);
     const activeArtifacts = artifacts.filter((a) => !a.expired);
@@ -591,8 +933,8 @@ export class GitHubActionsService {
       throw Object.assign(
         new Error(
           expired
-            ? "The output artifact for this workflow run has expired on GitHub."
-            : "No downloadable output artifact was found for this workflow run."
+            ? "The CSV artifact for this workflow run has expired on GitHub."
+            : "No downloadable CSV artifact was found for this workflow run."
         ),
         { statusCode: 404 }
       );
@@ -625,13 +967,16 @@ export class GitHubActionsService {
         );
       }
       const parsedRedirect = new URL(location);
-      if (parsedRedirect.protocol !== "https:") {
+      if (
+        parsedRedirect.protocol !== "https:" ||
+        !isAllowedRedirectHost(parsedRedirect.hostname)
+      ) {
         throw Object.assign(
-          new Error("Blocked non-HTTPS artifact redirect."),
+          new Error("Blocked untrusted artifact download redirect."),
           { statusCode: 502 }
         );
       }
-      // Download signed artifact URL without forwarding the GitHub token header.
+
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 45_000);
       try {
@@ -658,9 +1003,9 @@ export class GitHubActionsService {
       });
     }
 
-    if (zipBuffer.byteLength > 50 * 1024 * 1024) {
+    if (zipBuffer.byteLength > MAX_ARTIFACT_BYTES) {
       throw Object.assign(
-        new Error("Artifact archive exceeds the 50 MB inspection limit."),
+        new Error("Artifact archive exceeds the 50 MB limit."),
         { statusCode: 413 }
       );
     }
@@ -692,216 +1037,64 @@ export class GitHubActionsService {
       }
     }
 
-    const summaryName = fileNames.find((n) =>
-      n.toLowerCase().endsWith("run_summary.json")
-    );
-    if (summaryName && (!jobId || categories.length === 0)) {
-      try {
-        const summary = JSON.parse(await zip.files[summaryName].async("string"));
-        if (summary && typeof summary === "object") {
-          if (!jobId && typeof summary.job_id === "string" && summary.job_id) {
-            jobId = summary.job_id;
-          }
-          if (categories.length === 0 && Array.isArray(summary.categories)) {
-            categories = summary.categories.map(String).filter(Boolean);
-          }
-          if (cities.length === 0 && Array.isArray(summary.cities)) {
-            cities = summary.cities.map(String).filter(Boolean);
-          }
-        }
-      } catch {
-        // Ignore malformed summary.
-      }
-    }
-
-    const masterJson = fileNames.find((n) =>
-      n.toLowerCase().endsWith("indore_healthcare_leads.json")
-    );
     const masterCsv = fileNames.find((n) =>
       n.toLowerCase().endsWith("indore_healthcare_leads.csv")
     );
-    const fallbackJson = fileNames.find((n) => {
+    const fallbackCsv = fileNames.find((n) => {
       const lower = n.toLowerCase();
       return (
-        lower.endsWith(".json") &&
-        !lower.includes("checkpoint") &&
-        !lower.includes("run_summary") &&
-        !lower.includes("job_metadata") &&
+        lower.endsWith(".csv") &&
         !lower.includes("by_combination/") &&
         !lower.includes("by_pincode/") &&
         !lower.includes("by_category/") &&
         !lower.includes("by_city/")
       );
     });
+    const masterJson = fileNames.find((n) =>
+      n.toLowerCase().endsWith("indore_healthcare_leads.json")
+    );
 
-    let rawRows: Record<string, unknown>[] = [];
+    let csvBuffer: Buffer;
+    let resultsCount = 0;
     let sourceFile = "";
 
-    if (masterJson) {
+    const csvEntry = masterCsv || fallbackCsv;
+    if (csvEntry) {
+      sourceFile = csvEntry;
+      const rawCsv = await zip.files[csvEntry].async("string");
+      const processed = neutralizeExistingCsv(rawCsv);
+      csvBuffer = processed.buffer;
+      resultsCount = processed.rowCount;
+    } else if (masterJson) {
       sourceFile = masterJson;
       const parsed = JSON.parse(await zip.files[masterJson].async("string"));
-      rawRows = Array.isArray(parsed) ? parsed : [];
-    } else if (fallbackJson) {
-      sourceFile = fallbackJson;
-      const parsed = JSON.parse(await zip.files[fallbackJson].async("string"));
-      rawRows = Array.isArray(parsed) ? parsed : [];
-    } else if (masterCsv) {
-      sourceFile = masterCsv;
-      const csvText = (await zip.files[masterCsv].async("string")).replace(
-        /^\uFEFF/,
-        ""
-      );
-      rawRows = parseCsv(csvText, {
-        columns: true,
-        skip_empty_lines: true,
-      }) as Record<string, unknown>[];
+      const rows = Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>[])
+        : [];
+      resultsCount = rows.length;
+      csvBuffer = buildCsvBufferFromRows(rows);
     } else {
       throw Object.assign(
-        new Error(
-          "Artifact archive does not contain a recognized leads JSON or CSV file."
-        ),
+        new Error("Artifact archive does not contain a CSV results file."),
         { statusCode: 404 }
       );
     }
 
-    const leads: NormalizedLead[] = rawRows.map((row, idx) => {
-      const primaryCategory = String(row.primary_category || "").trim();
-      const searchCategory = String(row.search_category || row.category || "").trim();
-      const pincode = String(row.pincode || "").trim();
-      const city = String(row.city || row.area || "").trim();
-      const placeUrl = normalizeOptionalField(row.place_url);
-
-      return {
-        s_no: Number(row.s_no) || idx + 1,
-        business_name: String(row.business_name || row.name || "").trim(),
-        category: primaryCategory || searchCategory || "",
-        primary_category: primaryCategory,
-        search_category: searchCategory,
-        city,
-        pincode,
-        phone_number: normalizeOptionalField(row.phone_number || row.phone),
-        email: normalizeEmail(row.email || row.email_address),
-        website: normalizeWebsite(row.website),
-        address: normalizeOptionalField(row.address),
-        area: String(row.area || "").trim(),
-        rating:
-          row.rating !== undefined && row.rating !== null && row.rating !== ""
-            ? String(row.rating)
-            : "",
-        reviews_count:
-          row.reviews_count !== undefined &&
-          row.reviews_count !== null &&
-          row.reviews_count !== ""
-            ? String(row.reviews_count)
-            : "",
-        source:
-          normalizeOptionalField(row.source) || (placeUrl ? "Google Maps" : ""),
-        place_url: placeUrl,
-        crawled_at: String(row.crawled_at || "").trim(),
-      };
-    });
-
-    if (categories.length === 0) {
-      categories = Array.from(
-        new Set(leads.map((l) => l.search_category || l.category).filter(Boolean))
-      );
-    }
-    if (cities.length === 0) {
-      cities = Array.from(new Set(leads.map((l) => l.city).filter(Boolean)));
-    }
-
-    const parsedData: ParsedArtifactData = {
+    const extracted: ExtractedCsvArtifact = {
       run_id: runId,
       artifact_id: target.id,
       artifact_name: target.name,
       job_id: jobId,
       categories,
       cities,
-      leads,
+      results_count: resultsCount,
+      csv_buffer: csvBuffer,
+      filename: buildCsvFilename(),
       source_file: sourceFile,
       fetched_at: new Date().toISOString(),
     };
 
-    this.setCache(runId, parsedData);
-    return parsedData;
+    this.setCache(runId, extracted);
+    return extracted;
   }
-}
-
-function normalizeOptionalField(value: unknown): string {
-  const str = String(value ?? "").trim();
-  if (!str || str.toUpperCase() === "N/A") return "";
-  return str;
-}
-
-function normalizeEmail(value: unknown): string {
-  const str = normalizeOptionalField(value);
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str) ? str : "";
-}
-
-function normalizeWebsite(value: unknown): string {
-  const raw = normalizeOptionalField(value);
-  if (!raw) return "";
-
-  // Google Maps responses sometimes wrap the site in a /url?q=... redirect.
-  if (raw.startsWith("/url?")) {
-    const match = /[?&]q=([^&]+)/.exec(raw);
-    if (match) {
-      try {
-        const target = decodeURIComponent(match[1]);
-        if (/^https?:\/\//i.test(target)) return target;
-      } catch {
-        // Fall through to the raw value.
-      }
-    }
-  }
-
-  if (/^https?:\/\//i.test(raw)) return raw;
-  if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/.*)?$/i.test(raw)) {
-    return `https://${raw}`;
-  }
-  return raw;
-}
-
-const EXPORT_COLUMNS: Array<{ key: keyof NormalizedLead; header: string; width: number }> = [
-  { key: "s_no", header: "S.No", width: 8 },
-  { key: "business_name", header: "Business Name", width: 32 },
-  { key: "category", header: "Category", width: 22 },
-  { key: "city", header: "City", width: 18 },
-  { key: "pincode", header: "PIN Code", width: 12 },
-  { key: "phone_number", header: "Phone Number", width: 18 },
-  { key: "email", header: "Email", width: 28 },
-  { key: "website", header: "Website", width: 32 },
-  { key: "address", header: "Address", width: 44 },
-  { key: "rating", header: "Rating", width: 10 },
-  { key: "reviews_count", header: "Reviews", width: 10 },
-  { key: "source", header: "Source", width: 16 },
-  { key: "place_url", header: "Google Maps URL", width: 40 },
-  { key: "crawled_at", header: "Crawled At", width: 24 },
-];
-
-function escapeCsvCell(value: unknown): string {
-  let str = String(value ?? "");
-  // Neutralize spreadsheet formula triggers in scraped business data.
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-export function buildCsvBuffer(leads: NormalizedLead[]): Buffer {
-  const header = EXPORT_COLUMNS.map((c) => escapeCsvCell(c.header)).join(",");
-  const rows = leads.map((lead) =>
-    EXPORT_COLUMNS.map((c) => escapeCsvCell(lead[c.key])).join(",")
-  );
-  return Buffer.from(`\uFEFF${[header, ...rows].join("\r\n")}\r\n`, "utf-8");
-}
-
-export async function buildXlsxBuffer(
-  leads: NormalizedLead[],
-  sheetName = "LeadForge Results"
-): Promise<Buffer> {
-  return buildXlsxWorkbook(leads, EXPORT_COLUMNS, sheetName);
 }

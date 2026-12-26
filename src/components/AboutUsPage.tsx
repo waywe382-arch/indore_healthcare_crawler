@@ -4,7 +4,6 @@ import {
   ArrowRight,
   Building2,
   Compass,
-  Database,
   Download,
   FileSpreadsheet,
   Globe,
@@ -23,7 +22,6 @@ import heroIllustration from "../assets/images/about_leadforge_hero_179828658636
 
 interface AboutUsPageProps {
   onOpenScraper: () => void;
-  onOpenResults: () => void;
 }
 
 const COLLECTED_FIELDS = [
@@ -91,7 +89,7 @@ const WORKFLOW_STEPS = [
     step: "04",
     title: "Export Results",
     description:
-      "Review organized listings and download your dataset in CSV, Excel, or JSON format.",
+      "Download your collected business listings directly as a clean CSV file.",
     Icon: Download,
   },
 ];
@@ -122,9 +120,9 @@ const WHY_LEADFORGE = [
     Icon: Layers,
   },
   {
-    title: "CSV, Excel, and JSON exports",
+    title: "Direct CSV export",
     description:
-      "Download clean spreadsheets or structured JSON files compatible with common analysis tools.",
+      "Download clean CSV spreadsheets ready for immediate use in spreadsheets and research tools.",
     Icon: FileSpreadsheet,
   },
   {
@@ -137,13 +135,8 @@ const WHY_LEADFORGE = [
 
 const PRIMARY_BUTTON =
   "inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary-hover whitespace-nowrap shrink-0";
-const SECONDARY_BUTTON =
-  "inline-flex items-center justify-center gap-2 rounded-lg border border-border-strong bg-surface px-4 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-muted whitespace-nowrap shrink-0";
 
-export function AboutUsPage({
-  onOpenScraper,
-  onOpenResults,
-}: AboutUsPageProps) {
+export function AboutUsPage({ onOpenScraper }: AboutUsPageProps) {
   const [imageFailed, setImageFailed] = useState(false);
 
   return (
@@ -194,14 +187,6 @@ export function AboutUsPage({
                 <Play className="h-4 w-4" aria-hidden="true" />
                 Open Live Scraper
               </button>
-              <button
-                type="button"
-                onClick={onOpenResults}
-                className={SECONDARY_BUTTON}
-              >
-                <Database className="h-4 w-4" aria-hidden="true" />
-                View Scraped Results
-              </button>
             </div>
           </div>
 
@@ -212,17 +197,16 @@ export function AboutUsPage({
                   <MapPin className="h-6 w-6" aria-hidden="true" />
                 </span>
                 <p className="font-display text-sm font-semibold text-foreground">
-                  Structured Map-to-Table Workflow
+                  Structured Map-to-CSV Workflow
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  Categories &amp; cities organized into CSV, Excel, and JSON
-                  exports
+                  Categories &amp; cities organized into downloadable CSV files
                 </p>
               </div>
             ) : (
               <img
                 src={heroIllustration}
-                alt="Illustration showing city map location pins connected into a structured business data table with CSV, Excel, and JSON export icons"
+                alt="Illustration showing city map location pins connected into a structured business data table with export icons"
                 referrerPolicy="no-referrer"
                 onError={() => setImageFailed(true)}
                 className="h-64 w-full object-cover sm:h-72 lg:h-full"

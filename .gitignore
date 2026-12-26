@@ -1,4 +1,4 @@
-﻿.env
+.env
 .env.*
 !.env.example
 node_modules/
@@ -6,3 +6,5 @@ dist/
 __pycache__/
 *.py[cod]
 output/
+.leadforge-active-job.json
+.leadforge-active-job.json.*.tmp
